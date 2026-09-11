@@ -66,7 +66,7 @@ export class Renderer {
     this.seenShedRate = 0;
   }
 
-  draw(sim: Simulation): void {
+  draw(sim: Simulation, bidderFocus = false): void {
     const ctx = this.ctx;
     const now = sim.now;
     const layout = computeLayout(sim, this.cssW, this.cssH);
@@ -76,7 +76,7 @@ export class Renderer {
     this.drawLanes(sim, layout);
     this.drawClients(sim, layout);
     this.drawFabric(sim, layout);
-    this.drawDownstreams(sim, layout);
+    this.drawDownstreams(sim, layout, bidderFocus);
     this.drawQueues(sim, layout);
     this.collectFates(sim, layout);
     this.drawParticles(sim, layout);
@@ -451,7 +451,7 @@ export class Renderer {
     }
   }
 
-  private drawDownstreams(sim: Simulation, l: SceneLayout): void {
+  private drawDownstreams(sim: Simulation, l: SceneLayout, bidderFocus: boolean): void {
     const ctx = this.ctx;
     const cap = sim.cfg.downstreams.concurrencyCapacity;
     for (let i = 0; i < sim.downstreams.length; i++) {
@@ -459,11 +459,13 @@ export class Renderer {
       const b = l.downstreams[i];
       if (!b) continue;
       const load = ds.inFlight / Math.max(1, cap);
-      this.panel(b.x, b.y, b.w, b.h, load > 1 ? SEMANTIC.cpuBad : SURFACE.border);
+      const enabled = sim.cfg.downstreamPool.circuitBreakerEnabled;
+      const open = enabled && ds.breaker !== 'closed';
+      this.panel(b.x, b.y, b.w, b.h, open ? SEMANTIC.shed : ds.stalled || load > 1 ? SEMANTIC.cpuBad : SURFACE.border);
 
       ctx.font = '600 12px "Big Shoulders", "Arial Narrow", sans-serif';
       ctx.fillStyle = SURFACE.text;
-      ctx.fillText(`BIDDER ${i + 1}`, b.x + 9, b.y + 15);
+      ctx.fillText(`BIDDER ${i + 1}${ds.stalled ? ' · STALLED' : ''}`, b.x + 9, b.y + 15);
 
       // Load bar
       const gw = b.w - 18;
@@ -476,11 +478,22 @@ export class Renderer {
       ctx.fillText(`${ds.inFlight}/${cap} in-flight`, b.x + 9, b.y + 39);
       const d = sim.cfg.downstreams;
       if (b.h > 52) {
-        ctx.fillText(
-          `p50 ${Math.round(d.responseTimeMedianMs)}ms · err ${(d.errorRate * 100).toFixed(1)}%`,
-          b.x + 9,
-          b.y + 51,
-        );
+        if (!bidderFocus && !enabled) {
+          ctx.fillText(`p50 ${Math.round(d.responseTimeMedianMs)}ms · err ${(d.errorRate * 100).toFixed(1)}%`, b.x + 9, b.y + 51);
+          continue;
+        }
+        const left = Math.max(0, ds.cooldownUntil - sim.now);
+        ctx.fillStyle = open ? SEMANTIC.shed : SURFACE.textDim;
+        const state = !enabled ? 'breaker off' : ds.breaker === 'open'
+          ? (left > 0 ? `OPEN · ${(left / 1000).toFixed(1)}s` : 'probe ready')
+          : ds.breaker === 'halfOpen' ? 'HALF-OPEN · probe' : 'CLOSED';
+        ctx.fillText(state, b.x + 9, b.y + 51);
+        if (b.h > 66) {
+          ctx.fillText(open ? 'Fabric → HTTP 503' : `p50 ${Math.round(d.responseTimeMedianMs)}ms`, b.x + 9, b.y + 64);
+        }
+        if (b.h > 80 && ds.circuitResponses > 0) {
+          ctx.fillText(`${ds.circuitResponses} circuit 503s`, b.x + 9, b.y + 77);
+        }
       }
     }
   }

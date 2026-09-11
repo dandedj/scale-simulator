@@ -25,6 +25,8 @@ export class MetricsCollector {
     acceptQueueDrops: 0,
     emfileDrops: 0,
     errors: 0,
+    circuitErrors: 0,
+    breakerTrips: 0,
     rejected: 0,
     retries: 0,
     tlsHandshakesCompleted: 0,
@@ -123,6 +125,14 @@ export class MetricsCollector {
     this.current.rejected++;
     this.totals.rejected++;
   }
+  countCircuitError(): void {
+    this.current.circuitErrors++;
+    this.totals.circuitErrors++;
+  }
+  countBreakerTrip(): void {
+    this.current.breakerTrips++;
+    this.totals.breakerTrips++;
+  }
   countRetry(): void {
     this.current.retries++;
     this.totals.retries++;
@@ -176,6 +186,8 @@ export class MetricsCollector {
       acceptQueueDrops: 0,
       emfileDrops: 0,
       errors: 0,
+      circuitErrors: 0,
+      breakerTrips: 0,
       rejected: 0,
       retries: 0,
       tlsHandshakesStarted: 0,

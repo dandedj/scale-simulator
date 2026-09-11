@@ -18,6 +18,7 @@ import type { Experiment, LockConfig, LockSite, SimulationConfig } from '../engi
 import { compareMeans, compareQuantiles, compareSuccessRates, type ABQuantile } from '../stats';
 import { Legend } from './legend';
 import { SystemOverview } from './overview';
+import { STORM_FOCUSES, type StormFocus, type StormFocusId } from '../stormFocus';
 
 const LOCK_SITES: LockSite[] = ['accept', 'request', 'handshake'];
 /** Monotonic id source for user-added locks (config-only; never touches engine RNG). */
@@ -29,6 +30,7 @@ type KnobScope = 'global' | 'sim';
 
 export interface ControlHooks {
   getSims(): Simulation[];
+  setFocus(id: StormFocusId): void;
   /** Single mode: swap the whole config and restart. */
   loadPreset(id: string): void;
   /** Comparison mode: apply a preset's tuning to one pane (clients shared). */
@@ -407,6 +409,60 @@ const GROUPS: Array<{ name: string; scope: KnobScope; knobs: KnobDef[]; toggles:
     toggles: [],
   },
   {
+    name: 'Bidder circuit breaker',
+    scope: 'sim',
+    knobs: [
+      {
+        label: 'Bidder trip ratio', min: 0.1, max: 1, step: 0.05,
+        get: (c) => c.downstreamPool.breakerFailureRatio, set: (c, v) => (c.downstreamPool.breakerFailureRatio = v),
+        format: (v) => `${Math.round(v * 100)}%`,
+        info: {
+          what: 'Fraction of unhealthy calls that opens a bidder circuit in RTB Fabric.',
+          how: 'Each bidder has its own roughly 2s rolling window. Errors, downstream deadlines, and calls slower than the slow-call threshold count as unhealthy. Circuit-generated HTTP 503 responses never enter the window.',
+          expect: 'A lower ratio trips sooner. Only the affected bidder stops receiving new calls; its targeted requests get HTTP 503 from Fabric.',
+        },
+      },
+      {
+        label: 'Bidder minimum samples', min: 1, max: 50, step: 1,
+        get: (c) => c.downstreamPool.breakerMinSamples, set: (c, v) => (c.downstreamPool.breakerMinSamples = v),
+        info: {
+          what: 'Minimum completed calls in one bidder’s rolling window before its circuit can open.',
+          how: 'The minimum sample count and trip ratio must both be met. A failed half-open probe reopens immediately.',
+          expect: 'Fewer samples react faster; more samples tolerate isolated failures. Sparse traffic may never reach a large minimum.',
+        },
+      },
+      {
+        label: 'Bidder slow call', min: 50, max: 1000, step: 10,
+        get: (c) => c.downstreamPool.breakerSlowCallMs, set: (c, v) => (c.downstreamPool.breakerSlowCallMs = v), format: ms,
+        info: {
+          what: 'Elapsed time from routing at which a completed bidder call counts as unhealthy.',
+          how: 'Includes outbound queue wait, wire to the bidder, and service. A slow success still reaches the client but counts against bidder health. A hanging call is recorded when its downstream deadline expires.',
+          expect: 'Set above healthy response times to avoid false trips. This measures slow calls; the downstream timeout still bounds each attempt.',
+        },
+      },
+      {
+        label: 'Bidder cooldown', min: 500, max: 10000, step: 250,
+        get: (c) => c.downstreamPool.breakerCooldownMs, set: (c, v) => (c.downstreamPool.breakerCooldownMs = v), format: (v) => `${(v / 1000).toFixed(1)}s`,
+        info: {
+          what: 'Time an open bidder circuit blocks traffic before allowing one recovery probe.',
+          how: 'Fabric returns HTTP 503 during cooldown without forwarding or opening bidder connections. Existing work drains. The next targeted request after cooldown becomes the sole half-open probe; other requests still get 503. Edits apply to the next cooldown.',
+          expect: 'A healthy probe resumes traffic. A failed or slow probe starts another cooldown. Longer cooldowns give an overwhelmed bidder more time to drain.',
+        },
+      },
+    ],
+    toggles: [
+      {
+        label: 'Fabric bidder breaker',
+        get: (c) => c.downstreamPool.circuitBreakerEnabled, set: (c, v) => (c.downstreamPool.circuitBreakerEnabled = v),
+        info: {
+          what: 'An independent circuit breaker in RTB Fabric for each bidder.',
+          how: 'Open circuits return HTTP 503 to clients, keeping their connections reusable when the response beats the client deadline. Queued calls fail fast, idle sockets stay intact, and calls already sent retain their deadlines. Disabling resets the circuits.',
+          expect: 'Stall one bidder in Bidder health and watch OPEN → cooldown → one probe → CLOSED after restore. Compare fewer client timeouts and TLS handshakes with the breaker off. Errors still follow the configured client retry policy.',
+        },
+      },
+    ],
+  },
+  {
     name: 'Downstreams',
     scope: 'sim',
     knobs: [
@@ -414,7 +470,7 @@ const GROUPS: Array<{ name: string; scope: KnobScope; knobs: KnobDef[]; toggles:
         label: 'Downstreams', min: 1, max: 6, step: 1, kind: 'structure', get: (c) => c.downstreams.count, set: (c, v) => (c.downstreams.count = v),
         info: {
           what: 'Number of downstream systems behind the fabric.',
-          how: 'Each request is routed to a random healthy downstream. Total downstream capacity = count × concurrency cap. Applied live (adds or removes nodes; removing one drains its queue).',
+          how: 'Each attempt targets a random downstream; an open circuit returns HTTP 503 instead of forwarding. Total downstream capacity = count × concurrency cap. Applied live (adds or removes nodes; removing one drains its queue).',
           expect: 'More downstreams give more aggregate concurrency and resilience (losing one matters less). Fewer concentrates load, so each saturates sooner and its latency inflates.',
         },
       },
@@ -445,7 +501,7 @@ const GROUPS: Array<{ name: string; scope: KnobScope; knobs: KnobDef[]; toggles:
         info: {
           what: 'Probability a downstream returns an error instead of a success.',
           how: 'Sampled per request; errors return faster than successes (half the sampled time). An error is returned to the client (square glyph), distinct from a timeout — it does not poison the connection.',
-          expect: 'A higher error rate lowers success directly and drives more retries. The fabric does not eject erroring downstreams, so a bad node keeps taking its share of traffic. Errors are cheaper than timeouts but still feed amplification.',
+          expect: 'A higher error rate lowers success directly and drives more retries. With the Fabric bidder breaker enabled, sustained errors open that bidder’s circuit and its share receives HTTP 503 during cooldown. Errors are cheaper than timeouts but still feed amplification.',
         },
       },
       {
@@ -463,16 +519,19 @@ const GROUPS: Array<{ name: string; scope: KnobScope; knobs: KnobDef[]; toggles:
 
 type Totals = Simulation['metrics']['totals'];
 
-const TOTAL_METRICS: Array<{ key: string; color: string; value(t: Totals): string }> = [
+const TOTAL_METRICS: Array<{ key: string; color: string; bidderOnly?: boolean; value(t: Totals): string }> = [
   { key: 'success', color: 'var(--ok)', value: (t) => `${(t.arrivals > 0 ? (t.successes / t.arrivals) * 100 : 100).toFixed(1)}%` },
   { key: 'ok', color: 'var(--ok)', value: (t) => fmtCount(t.successes) },
   { key: 'timeout', color: 'var(--bad)', value: (t) => fmtCount(t.timeouts) },
+  { key: 'circuit 503', color: 'var(--warn)', bidderOnly: true, value: (t) => fmtCount(t.circuitErrors) },
+  { key: 'circuits opened', color: 'var(--warn)', bidderOnly: true, value: (t) => fmtCount(t.breakerTrips) },
   { key: 'error', color: 'var(--err)', value: (t) => fmtCount(t.errors) },
   { key: 'shed·tls', color: 'var(--warn)', value: (t) => fmtCount(t.shedTls) },
   { key: 'shed·conn', color: 'var(--warn)', value: (t) => fmtCount(t.shedConnLimit) },
   { key: 'drop·acceptq', color: 'var(--warn)', value: (t) => fmtCount(t.acceptQueueDrops) },
   { key: 'emfile', color: 'var(--bad)', value: (t) => fmtCount(t.emfileDrops) },
   { key: 'retries', color: 'var(--retry)', value: (t) => fmtCount(t.retries) },
+  { key: 'TLS completed', color: 'var(--tls)', value: (t) => fmtCount(t.tlsHandshakesCompleted) },
   { key: 'resumed TLS', color: 'var(--tls)', value: (t) => fmtCount(t.resumedHandshakes) },
   { key: 'wasted TLS', color: 'var(--bad)', value: (t) => fmtCount(t.wastedHandshakes) },
 ];
@@ -519,6 +578,11 @@ export class ControlPanel {
   private logList!: HTMLElement;
   private totalsEl!: HTMLElement;
   private locksListEl!: HTMLElement;
+  private bidderList!: HTMLElement;
+  private bidderTopology = '';
+  private focus = STORM_FOCUSES[0];
+  private focusDescription!: HTMLElement;
+  private focusInstruction!: HTMLElement;
   private lastTotalsHtml = '';
   /** Cached p99 tail comparison (recomputed on a throttle — it pools+sorts samples). */
   private tailResult: ABQuantile | null = null;
@@ -543,10 +607,13 @@ export class ControlPanel {
     this.header = header;
     this.hooks = hooks;
     this.buildHeaderControls();
+    this.buildFocusModes();
+    this.buildBidderHealth();
     this.buildPresets();
     this.buildKnobs();
     this.buildTotals();
     this.buildEventLog();
+    this.setFocus(this.focus);
   }
 
   // -- Header: pulse + time --------------------------------------------------
@@ -630,6 +697,113 @@ export class ControlPanel {
     input.value = String(value);
     input.addEventListener('input', () => onInput(parseFloat(input.value)));
     return input;
+  }
+
+  private buildFocusModes(): void {
+    const section = el('div', 'panel-section storm-focus');
+    section.appendChild(el('h2', 'panel-title', 'Scenario focus'));
+    const modes = el('div', 'storm-focus-options');
+    modes.setAttribute('role', 'group');
+    modes.setAttribute('aria-label', 'Connection Storm focus mode');
+    for (const focus of STORM_FOCUSES) {
+      const button = el('button', 'storm-focus-button', focus.label);
+      button.dataset.focus = focus.id;
+      button.title = `Start a fresh ${focus.label.toLowerCase()} scenario`;
+      button.addEventListener('click', () => this.hooks.setFocus(focus.id));
+      modes.appendChild(button);
+    }
+    this.focusDescription = el('p', 'storm-focus-description');
+    this.focusInstruction = el('p', 'storm-focus-instruction');
+    section.append(modes, this.focusDescription, this.focusInstruction,
+      el('p', 'scenario-note', 'Changing focus starts a fresh run. Tune any scenario below.'));
+    this.side.appendChild(section);
+  }
+
+  /** Keep the chosen mode prominent; configuration edits remain per pane. */
+  setFocus(focus: StormFocus, selectedScenarios: string[] = []): void {
+    this.focus = focus;
+    this.focusDescription.textContent = focus.description;
+    this.focusInstruction.textContent = focus.startHint;
+    this.side.querySelectorAll<HTMLElement>('[data-focus]').forEach((button) => {
+      const active = button.dataset.focus === focus.id;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
+    this.side.querySelectorAll<HTMLElement>('[data-preset]').forEach((card) => {
+      // Cross-focus comparisons in existing links keep both selected cards visible.
+      card.hidden = !focus.presets.includes(card.dataset.preset!) && !selectedScenarios.includes(card.dataset.preset!);
+    });
+    const grid = this.side.querySelector<HTMLElement>('.preset-grid')!;
+    grid.classList.toggle('single-preset', [...grid.children].filter((card) => !(card as HTMLElement).hidden).length === 1);
+    this.side.querySelectorAll<HTMLElement>('[data-experiment]').forEach((card) => {
+      card.hidden = !focus.experiments.includes(card.dataset.experiment!);
+    });
+    this.side.querySelector<HTMLElement>('.experiments')!.hidden = focus.experiments.length === 0;
+    this.side.querySelector<HTMLElement>('.bidder-health')!.hidden = focus.id !== 'bidder';
+    this.side.querySelectorAll<HTMLDetailsElement>('[data-knob-group]').forEach((group) => {
+      group.open = group.dataset.knobGroup === focus.openGroup;
+    });
+    this.lastTotalsHtml = '';
+  }
+
+  private buildBidderHealth(): void {
+    const section = el('div', 'panel-section bidder-health');
+    section.appendChild(el('h2', 'panel-title', 'Bidder health'));
+    section.appendChild(el('p', 'scenario-note', 'Faults affect the same bidder in both comparison panes. Restore removes the stall; existing work still drains.'));
+    const compare = el('button', 'btn btn-small bidder-compare', 'COMPARE BREAKER OFF / ON');
+    compare.addEventListener('click', () => this.hooks.applyExperiment('bidder-breaker'));
+    section.appendChild(compare);
+    this.bidderList = el('div', 'bidder-list');
+    section.appendChild(this.bidderList);
+    this.side.appendChild(section);
+  }
+
+  private updateBidderHealth(sims: Simulation[]): void {
+    const topology = sims.map((s) => s.downstreams.length).join(',');
+    if (topology !== this.bidderTopology) {
+      this.bidderTopology = topology;
+      this.bidderList.replaceChildren();
+      const count = Math.max(...sims.map((s) => s.downstreams.length));
+      for (let id = 0; id < count; id++) {
+        const row = el('div', 'bidder-health-row');
+        const header = el('div', 'bidder-health-header');
+        const button = el('button', 'btn btn-small') as HTMLButtonElement;
+        button.dataset.bidder = String(id);
+        button.addEventListener('click', () => {
+          const current = this.hooks.getSims();
+          const stalled = !current.some((sim) => sim.downstreams[id]?.stalled);
+          for (const sim of current) sim.setDownstreamStalled(id, stalled);
+        });
+        header.append(el('b', '', `Bidder ${id + 1}`), button);
+        row.appendChild(header);
+        for (let pane = 0; pane < sims.length; pane++) {
+          const status = el('div', 'bidder-health-status');
+          status.dataset.status = `${pane}-${id}`;
+          row.appendChild(status);
+        }
+        this.bidderList.appendChild(row);
+      }
+    }
+    this.bidderList.querySelectorAll<HTMLButtonElement>('[data-bidder]').forEach((button) => {
+      const id = Number(button.dataset.bidder);
+      const stalled = sims.some((sim) => sim.downstreams[id]?.stalled);
+      const label = stalled ? 'RESTORE' : 'STALL';
+      if (button.textContent !== label) button.textContent = label;
+      button.classList.toggle('active', stalled);
+      button.setAttribute('aria-label', `${stalled ? 'Restore' : 'Stall'} bidder ${id + 1}${sims.length > 1 ? ' in both sims' : ''}`);
+      button.setAttribute('aria-pressed', String(stalled));
+    });
+    sims.forEach((sim, pane) => sim.downstreams.forEach((ds) => {
+      const status = this.bidderList.querySelector<HTMLElement>(`[data-status="${pane}-${ds.id}"]`)!;
+      const enabled = sim.cfg.downstreamPool.circuitBreakerEnabled;
+      const left = Math.max(0, ds.cooldownUntil - sim.now);
+      const state = !enabled ? 'BREAKER OFF' : ds.breaker === 'open'
+        ? (left > 0 ? `OPEN · cooldown ${(left / 1000).toFixed(1)}s` : 'HALF-OPEN · awaiting traffic')
+        : ds.breaker === 'halfOpen' ? 'HALF-OPEN · one probe' : 'CLOSED · traffic flowing';
+      const text = `${sims.length > 1 ? `SIM ${PANE_TAGS[pane]} · ` : ''}${ds.stalled ? 'STALLED · ' : ''}${state}\n${ds.inFlight} working · ${ds.forwarded} sent · ${ds.circuitResponses} HTTP 503`;
+      if (status.textContent !== text) status.textContent = text;
+      status.dataset.state = enabled ? ds.breaker : 'disabled';
+    }));
   }
 
   // -- Presets ------------------------------------------------------------------
@@ -749,6 +923,7 @@ export class ControlPanel {
       }
       const details = document.createElement('details');
       details.className = 'knob-group';
+      details.dataset.knobGroup = group.name;
       if (group.name === 'RTB Fabric') details.open = true;
       const summary = document.createElement('summary');
       summary.textContent = group.name;
@@ -820,6 +995,7 @@ export class ControlPanel {
   private buildLocksGroup(section: HTMLElement): void {
     const details = document.createElement('details');
     details.className = 'knob-group';
+    details.dataset.knobGroup = 'Locks (contention)';
     const summary = document.createElement('summary');
     summary.textContent = 'Locks (contention)';
     details.appendChild(summary);
@@ -1091,6 +1267,9 @@ export class ControlPanel {
     }
     const sims = this.hooks.getSims();
     const compare = sims.length > 1;
+    if (this.focus.id === 'bidder') this.updateBidderHealth(sims);
+    const circuitMetrics = this.focus.id === 'bidder' || sims.some((s) =>
+      s.cfg.downstreamPool.circuitBreakerEnabled || s.metrics.totals.breakerTrips > 0);
     // The p99 tail test pools and sorts the rolling latency window, so recompute
     // it on a throttle (a few times a second) rather than every frame.
     if (compare) {
@@ -1106,7 +1285,7 @@ export class ControlPanel {
     } else {
       this.tailResult = null;
     }
-    const html = compare ? totalsHtmlCompare(sims, this.tailResult) : totalsHtmlSingle(sims[0]);
+    const html = compare ? totalsHtmlCompare(sims, this.tailResult, circuitMetrics) : totalsHtmlSingle(sims[0], circuitMetrics);
     if (this.lastTotalsHtml !== html) {
       this.lastTotalsHtml = html;
       this.totalsEl.className = compare ? 'totals-cmp' : 'totals-grid';
@@ -1136,12 +1315,16 @@ export class ControlPanel {
   resetLog(): void {
     this.renderedEvents = [];
     this.logList.innerHTML = '';
+    // A fresh scenario must not briefly display the previous run's cached
+    // p99 comparison while waiting for the next throttled calculation.
+    this.tailResult = null;
+    this.lastTailWall = 0;
   }
 }
 
-function totalsHtmlSingle(sim: Simulation): string {
+function totalsHtmlSingle(sim: Simulation, circuitMetrics: boolean): string {
   const t = sim.metrics.totals;
-  return TOTAL_METRICS.map(
+  return TOTAL_METRICS.filter((m) => circuitMetrics || !m.bidderOnly).map(
     (m) => `<div class="total"><span style="color:${m.color}">${m.value(t)}</span><label>${m.key}</label></div>`,
   ).join('');
 }
@@ -1156,12 +1339,12 @@ function pooledSortedLatencies(sim: Simulation): number[] {
   return all;
 }
 
-function totalsHtmlCompare(sims: Simulation[], tail: ABQuantile | null): string {
+function totalsHtmlCompare(sims: Simulation[], tail: ABQuantile | null, circuitMetrics: boolean): string {
   const head =
     `<div class="cmp-row cmp-head"><label></label>` +
     sims.map((_, i) => `<span class="tag-${PANE_TAGS[i].toLowerCase()}">SIM ${PANE_TAGS[i]}</span>`).join('') +
     `</div>`;
-  const rows = TOTAL_METRICS.map((m) => {
+  const rows = TOTAL_METRICS.filter((m) => circuitMetrics || !m.bidderOnly).map((m) => {
     const cells = sims
       .map((s) => `<span style="color:${m.color}">${m.value(s.metrics.totals)}</span>`)
       .join('');

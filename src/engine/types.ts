@@ -192,6 +192,13 @@ export interface DownstreamPoolConfig {
   requestTimeoutMs: number;
   /** Time to establish a fabric→downstream connection (ms). */
   connectMs: number;
+  /** Independent fabric-side circuit per bidder; HTTP 503 preserves the client socket. */
+  circuitBreakerEnabled: boolean;
+  breakerFailureRatio: number;
+  breakerMinSamples: number;
+  breakerCooldownMs: number;
+  /** Calls slower than this count as unhealthy even if they eventually succeed. */
+  breakerSlowCallMs: number;
 }
 
 export interface DownstreamConfig {
@@ -319,6 +326,9 @@ export interface MetricsBucket {
   /** accept() calls that failed with EMFILE (file-descriptor ceiling reached). */
   emfileDrops: number;
   errors: number;
+  /** Circuit-generated HTTP 503 responses received by clients (subset of errors). */
+  circuitErrors: number;
+  breakerTrips: number;
   rejected: number;
   retries: number;
   tlsHandshakesStarted: number;

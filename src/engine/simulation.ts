@@ -248,6 +248,9 @@ export class RequestSim {
   dsTimeoutEvent: ScheduledEvent | null = null;
   /** True while this request is its client breaker's single half-open probe. */
   isClientProbe = false;
+  /** Status returned by the fabric for the current attempt. */
+  httpStatus: number | null = null;
+  circuitRejected = false;
   clientId: number;
 
   constructor(clientId: number) {
@@ -299,13 +302,17 @@ class BreakerWindow {
   }
 }
 
-/** A request waiting (with its attempt number) for a downstream connection. */
-interface DsQueueEntry {
+/** One outbound attempt, from queue admission through completion or deadline. */
+interface DownstreamCall {
   req: RequestSim;
   attempt: number;
   /** Absolute sim time at which the fabric abandons this downstream call. */
   deadline: number;
   expiry: ScheduledEvent | null;
+  startedAt: number;
+  generation: number;
+  probe: boolean;
+  done: boolean;
 }
 
 /** A connection waiting (time-bounded) for a TLS handshake permit. */
@@ -316,10 +323,20 @@ interface PermitWaiter {
 
 export class DownstreamSim {
   inFlight = 0;
+  stalled = false;
+  breaker: BreakerState = 'closed';
+  breakerSince = 0;
+  cooldownUntil = 0;
+  probeInFlight = false;
+  breakerGeneration = 0;
+  window = new BreakerWindow();
+  forwarded = 0;
+  circuitResponses = 0;
+  trips = 0;
   /** Fabric-side connections to this downstream. */
   conns: ConnSim[] = [];
   /** Requests waiting for a free fabric→downstream connection. */
-  queue: DsQueueEntry[] = [];
+  queue: DownstreamCall[] = [];
   id: number;
 
   constructor(id: number) {
@@ -415,9 +432,11 @@ export class Simulation {
   private cpuSaturatedSince: number | null = null;
 
   cfg: SimulationConfig;
+  private downstreamBreakerEnabled: boolean;
 
   constructor(cfg: SimulationConfig) {
     this.cfg = cfg;
+    this.downstreamBreakerEnabled = cfg.downstreamPool.circuitBreakerEnabled;
     this.rng = new Rng(cfg.seed);
     this.cpu = new CpuScheduler(cfg.fabric.cpuCapacity);
     this.connRateTokens = cfg.fabric.connRateBurst;
@@ -464,6 +483,7 @@ export class Simulation {
 
   /** Advance the simulation by dt virtual milliseconds. */
   step(dtMs: number): void {
+    this.syncDownstreamBreakers();
     let remaining = dtMs;
     while (remaining > 0) {
       const slice = Math.min(SLICE_MS, remaining);
@@ -496,6 +516,30 @@ export class Simulation {
     this.pulseUntil = this.now + durationMs;
     this.metrics.log(this.now, 'warn', `Traffic pulse: ${factor}x for ${(durationMs / 1000).toFixed(1)}s`);
     this.rescheduleArrivals();
+  }
+
+  /** Inject a slow bidder. Existing work drains naturally, including after restore. */
+  setDownstreamStalled(id: number, stalled: boolean): void {
+    const ds = this.downstreams[id];
+    if (!ds || ds.stalled === stalled) return;
+    ds.stalled = stalled;
+    this.metrics.log(this.now, stalled ? 'warn' : 'info',
+      `Bidder ${id + 1} ${stalled ? 'STALLED — new calls take at least 1.5s' : 'restored — existing work still drains'}`);
+  }
+
+  /** Disabling live invalidates old probes; re-enabling starts with fresh evidence. */
+  syncDownstreamBreakers(): void {
+    const enabled = this.cfg.downstreamPool.circuitBreakerEnabled;
+    if (enabled === this.downstreamBreakerEnabled) return;
+    this.downstreamBreakerEnabled = enabled;
+    for (const ds of this.downstreams) {
+      ds.breakerGeneration++;
+      ds.breaker = 'closed';
+      ds.breakerSince = this.now;
+      ds.probeInFlight = false;
+      ds.cooldownUntil = 0;
+      ds.window.reset();
+    }
   }
 
   /** Re-sample every client's next arrival (call after rate changes). */
@@ -544,6 +588,7 @@ export class Simulation {
     // Every queued entry holds exactly one outstanding fabricInFlight count,
     // dead or alive — drop them all; only live ones get an answer.
     for (const entry of ds.queue) {
+      entry.done = true;
       this.fabricInFlight--;
       if (entry.expiry) entry.expiry.active = false;
       if (entry.req.attempt === entry.attempt && !entry.req.fate) {
@@ -745,6 +790,7 @@ export class Simulation {
       this.resolve(req, 'success');
     } else {
       this.metrics.countError();
+      if (req.circuitRejected) this.metrics.countCircuitError();
       this.recordClientOutcome(client, req, false);
       this.resolve(req, 'error');
     }
@@ -809,6 +855,8 @@ export class Simulation {
     req.conn = null;
     req.dsConn = null;
     req.downstreamId = -1;
+    req.httpStatus = null;
+    req.circuitRejected = false;
     this.startAttempt(client, req);
   }
 
@@ -1244,46 +1292,125 @@ export class Simulation {
     });
   }
 
+  // -- Fabric → bidder circuits ------------------------------------------------
+
+  private downstreamBreakerAllows(ds: DownstreamSim): boolean {
+    if (!this.cfg.downstreamPool.circuitBreakerEnabled) return true;
+    if (ds.breaker === 'open' && this.now >= ds.cooldownUntil) {
+      ds.breaker = 'halfOpen';
+      ds.breakerSince = this.now;
+      this.metrics.log(this.now, 'info', `Bidder ${ds.id + 1} HALF-OPEN — one recovery probe`);
+    }
+    if (ds.breaker === 'closed') return true;
+    if (ds.breaker === 'halfOpen' && !ds.probeInFlight) {
+      ds.probeInFlight = true;
+      return true;
+    }
+    return false;
+  }
+
+  private recordDownstreamOutcome(ds: DownstreamSim, call: DownstreamCall, ok: boolean): void {
+    const p = this.cfg.downstreamPool;
+    if (!p.circuitBreakerEnabled || !this.downstreams.includes(ds) ||
+        call.generation !== ds.breakerGeneration) return;
+    const healthy = ok && this.now - call.startedAt < p.breakerSlowCallMs;
+    if (call.probe && ds.breaker === 'halfOpen') {
+      ds.probeInFlight = false;
+      if (healthy) {
+        ds.breaker = 'closed';
+        ds.breakerSince = this.now;
+        ds.breakerGeneration++;
+        ds.window.reset();
+        this.metrics.log(this.now, 'info', `Bidder ${ds.id + 1} circuit CLOSED — probe healthy, traffic resumed`);
+      } else {
+        this.openDownstreamBreaker(ds);
+      }
+      return;
+    }
+    if (ds.breaker !== 'closed') return;
+    ds.window.record(this.now, healthy);
+    const { failures, total } = ds.window.ratio(this.now);
+    if (total >= p.breakerMinSamples && failures / total >= p.breakerFailureRatio) {
+      this.openDownstreamBreaker(ds);
+    }
+  }
+
+  private openDownstreamBreaker(ds: DownstreamSim): void {
+    ds.breaker = 'open';
+    ds.breakerSince = this.now;
+    ds.cooldownUntil = this.now + this.cfg.downstreamPool.breakerCooldownMs;
+    ds.breakerGeneration++;
+    ds.probeInFlight = false;
+    ds.trips++;
+    this.metrics.countBreakerTrip();
+    this.metrics.log(this.now, 'warn',
+      `Bidder ${ds.id + 1} circuit OPEN — HTTP 503, no new bidder traffic for ${((ds.cooldownUntil - this.now) / 1000).toFixed(1)}s; existing work drains`);
+    // No queued request may leak through the open circuit. Already-sent work
+    // retains its deadline and may finish; idle connections are left intact.
+    for (const call of ds.queue.splice(0)) {
+      if (call.expiry) call.expiry.active = false;
+      call.done = true;
+      this.fabricInFlight--;
+      if (call.req.attempt === call.attempt && !call.req.fate) this.respondCircuitOpen(call.req, ds);
+    }
+  }
+
+  private respondCircuitOpen(req: RequestSim, ds: DownstreamSim): void {
+    ds.circuitResponses++;
+    req.circuitRejected = true;
+    this.respondError(req, 503);
+  }
+
   private routeToDownstream(req: RequestSim): void {
     const p = this.cfg.downstreamPool;
-    // Random IP selection across all downstreams — the fabric does not
-    // circuit-break or eject downstreams; a slow or erroring one is bounded
-    // only by the per-call downstream timeout.
     if (this.downstreams.length === 0) {
       this.fabricInFlight--;
       this.respondError(req);
       return;
     }
+    // Preserve random target selection. A call aimed at an open bidder gets
+    // an HTTP error from Fabric; it isn't silently reassigned to another bidder.
     const ds = this.downstreams[Math.floor(this.rng.next() * this.downstreams.length)];
     req.downstreamId = ds.id;
-    const deadline = this.now + p.requestTimeoutMs;
-    const idle = ds.conns.find((c) => c.state === 'idle');
-    if (idle) {
-      this.forwardToDownstream(req, ds, idle, deadline);
+    if (!this.downstreamBreakerAllows(ds)) {
+      this.fabricInFlight--;
+      this.respondCircuitOpen(req, ds);
       return;
     }
-    // A fabric→downstream connection also costs a file descriptor. Under the FD
-    // ceiling, when the budget is exhausted no new outbound socket can open; the
-    // request waits in the queue and expires on the downstream timeout.
+    const deadline = this.now + p.requestTimeoutMs;
+    const call: DownstreamCall = {
+      req, attempt: req.attempt, deadline, expiry: null, startedAt: this.now,
+      generation: ds.breakerGeneration,
+      probe: p.circuitBreakerEnabled && ds.breaker === 'halfOpen', done: false,
+    };
+    const idle = ds.conns.find((c) => c.state === 'idle');
+    if (idle) {
+      this.forwardToDownstream(call, ds, idle);
+      return;
+    }
     if (ds.conns.filter((c) => c.state !== 'closing').length < p.poolSizePerDownstream && this.hasFreeFd()) {
       this.openDownstreamConn(ds);
     }
-    // The downstream deadline covers queue wait + wire time: a request that
-    // sat in the queue forwards with only its remaining budget.
     req.setPhase('queuedAtFabric', this.now, deadline);
-    const entry: DsQueueEntry = { req, attempt: req.attempt, deadline, expiry: null };
-    entry.expiry = this.queue.schedule(deadline, () => this.onQueueExpiry(ds, entry));
-    ds.queue.push(entry);
+    call.expiry = this.queue.schedule(deadline, () => this.onQueueExpiry(ds, call));
+    ds.queue.push(call);
   }
 
-  /** The fabric abandons a downstream call that never left the queue. */
-  private onQueueExpiry(ds: DownstreamSim, entry: DsQueueEntry): void {
-    const idx = ds.queue.indexOf(entry);
+  private onQueueExpiry(ds: DownstreamSim, call: DownstreamCall): void {
+    const idx = ds.queue.indexOf(call);
     if (idx < 0) return;
     ds.queue.splice(idx, 1);
+    this.finishDownstreamCall(ds, call, false);
+    if (call.req.attempt === call.attempt && !call.req.fate) this.respondError(call.req, 504);
+  }
+
+  /** Each outbound attempt owns its accounting, even if the client has retried. */
+  private finishDownstreamCall(ds: DownstreamSim, call: DownstreamCall, ok: boolean): void {
+    if (call.done) return;
+    call.done = true;
+    if (call.expiry) call.expiry.active = false;
     this.fabricInFlight--;
-    if (entry.req.attempt !== entry.attempt || entry.req.fate) return;
-    this.respondError(entry.req);
+    this.recordDownstreamOutcome(ds, call, ok);
   }
 
   private openDownstreamConn(ds: DownstreamSim): void {
@@ -1302,34 +1429,44 @@ export class Simulation {
     for (;;) {
       const idle = ds.conns.find((c) => c.state === 'idle');
       if (!idle) return;
-      const entry = ds.queue.shift();
-      if (!entry) return;
-      const { req, attempt, deadline } = entry;
-      if (entry.expiry) entry.expiry.active = false;
-      if (req.attempt !== attempt || req.fate) {
-        // Dead on dequeue: the client gave up while this sat in the queue.
-        // The queue did nothing but delay the discovery — the AWS lesson on
-        // why queues must be bounded by time.
-        this.fabricInFlight--;
+      const call = ds.queue.shift();
+      if (!call) return;
+      if (call.expiry) call.expiry.active = false;
+      if (call.req.attempt !== call.attempt || call.req.fate) {
+        this.finishDownstreamCall(ds, call, false);
         continue;
       }
-      this.forwardToDownstream(req, ds, idle, deadline);
+      this.forwardToDownstream(call, ds, idle);
     }
   }
 
-  private forwardToDownstream(req: RequestSim, ds: DownstreamSim, conn: ConnSim, deadline: number): void {
-    const a = req.attempt;
+  private forwardToDownstream(call: DownstreamCall, ds: DownstreamSim, conn: ConnSim): void {
+    const { req, attempt, deadline } = call;
     conn.setState('busy', this.now);
     req.dsConn = conn;
+    ds.forwarded++;
     req.setPhase('travelingToDownstream', this.now, this.now + NET_FABRIC_DS_MS);
-    req.dsTimeoutEvent = this.queue.schedule(Math.max(this.now + 1, deadline), () => {
-      if (req.dsConn !== conn || req.attempt !== a) return;
-      this.onDownstreamTimeout(req, ds, conn);
+    // Never key this timeout on the mutable request: a client retry can reuse
+    // it before the old bidder call times out, and that failure must still count.
+    call.expiry = this.queue.schedule(Math.max(this.now + 1, deadline), () => {
+      if (call.done) return;
+      conn.setState('closing', this.now);
+      this.queue.schedule(this.now + CLOSE_LINGER_MS, () => {
+        ds.conns = ds.conns.filter((c) => c !== conn);
+      });
+      this.finishDownstreamCall(ds, call, false);
+      if (req.attempt === attempt) {
+        req.dsConn = null;
+        req.dsTimeoutEvent = null;
+        if (!req.fate) this.respondError(req, 504);
+      }
     });
-    this.queue.schedule(this.now + NET_FABRIC_DS_MS, () => this.downstreamReceive(req, a, ds, conn));
+    req.dsTimeoutEvent = call.expiry;
+    this.queue.schedule(this.now + NET_FABRIC_DS_MS, () => this.downstreamReceive(call, ds, conn));
   }
 
-  private downstreamReceive(req: RequestSim, attempt: number, ds: DownstreamSim, conn: ConnSim): void {
+  private downstreamReceive(call: DownstreamCall, ds: DownstreamSim, conn: ConnSim): void {
+    const { req, attempt } = call;
     const d = this.cfg.downstreams;
     ds.inFlight++;
     const isError = this.rng.chance(d.errorRate);
@@ -1339,73 +1476,39 @@ export class Simulation {
     );
     let duration = sample * ds.loadFactor(d.concurrencyCapacity);
     if (isError) duration *= ERROR_TIME_FACTOR;
-    if (req.attempt === attempt && !req.fate) {
+    if (ds.stalled) duration = Math.max(1500, duration * 20);
+    if (req.attempt === attempt && !req.fate && !call.done) {
       req.setPhase('atDownstream', this.now, this.now + duration);
     }
     this.queue.schedule(this.now + duration, () => {
       ds.inFlight--;
-      this.downstreamComplete(req, attempt, ds, conn, isError);
+      if (call.done) return; // timed out; wasted bidder work has now drained
+      this.finishDownstreamCall(ds, call, !isError);
+      conn.setState('idle', this.now);
+      this.serveDsQueue(ds);
+      if (req.attempt !== attempt) return;
+      req.dsTimeoutEvent = null;
+      req.dsConn = null;
+      if (req.fate) return;
+      if (isError) {
+        this.respondError(req);
+      } else {
+        req.httpStatus = 200;
+        const wire = NET_FABRIC_DS_MS + this.clientHopMs();
+        req.setPhase('returning', this.now, this.now + wire);
+        this.queue.schedule(this.now + wire, () => {
+          if (req.attempt !== attempt || req.fate) return;
+          this.clientReceive(req, 'success');
+        });
+      }
     });
   }
 
-  private downstreamComplete(
-    req: RequestSim,
-    attempt: number,
-    ds: DownstreamSim,
-    conn: ConnSim,
-    isError: boolean,
-  ): void {
-    if (conn.state === 'closing') {
-      // The fabric already timed this call out and poisoned the connection;
-      // the downstream's work was wasted and everything is accounted for.
-      return;
-    }
-    conn.setState('idle', this.now);
-    this.serveDsQueue(ds);
-    if (req.attempt !== attempt) {
-      // The connection is fine, but this response belongs to a dead attempt.
-      this.fabricInFlight--;
-      return;
-    }
-    if (req.dsTimeoutEvent) {
-      req.dsTimeoutEvent.active = false;
-      req.dsTimeoutEvent = null;
-    }
-    req.dsConn = null;
-    this.fabricInFlight--;
-    if (req.fate) return; // client timed out; the response has nowhere to go
-    if (isError) {
-      this.respondError(req);
-    } else {
-      const wire = NET_FABRIC_DS_MS + this.clientHopMs();
-      req.setPhase('returning', this.now, this.now + wire);
-      const a = req.attempt;
-      this.queue.schedule(this.now + wire, () => {
-        if (req.attempt !== a || req.fate) return;
-        this.clientReceive(req, 'success');
-      });
-    }
-  }
-
-  /** Fabric-side timeout on the downstream call: poison the outbound conn. */
-  private onDownstreamTimeout(req: RequestSim, ds: DownstreamSim, conn: ConnSim): void {
-    req.dsConn = null;
-    req.dsTimeoutEvent = null;
-    if (conn.state === 'busy') {
-      conn.setState('closing', this.now);
-      this.queue.schedule(this.now + CLOSE_LINGER_MS, () => {
-        ds.conns = ds.conns.filter((c) => c !== conn);
-      });
-    }
-    this.fabricInFlight--;
-    if (req.fate) return;
-    this.respondError(req);
-  }
-
   /** Send an error response back to the client. */
-  private respondError(req: RequestSim): void {
+  private respondError(req: RequestSim, status = 502): void {
     if (req.fate) return;
     const a = req.attempt;
+    req.httpStatus = status;
     req.setPhase('returning', this.now, this.now + this.clientHopMs());
     this.queue.schedule(this.now + this.clientHopMs(), () => {
       if (req.attempt !== a || req.fate) return;

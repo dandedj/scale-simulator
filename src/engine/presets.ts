@@ -13,11 +13,12 @@
  *   - TLS permits ≈ what the CPU can finish before clients hang up; waiters
  *     are shed with an RST after the permit wait.
  *
- * Scenarios vary ONLY the RTB Fabric configuration. Every scenario shares one
- * fixed, deliberately aggressive client profile (SCENARIO_CLIENTS) — identical
+ * The pulse scenarios share one deliberately aggressive client profile
+ * (SCENARIO_CLIENTS) — identical
  * traffic shape and client behavior — so switching scenarios isolates the
- * fabric-side differences. Traffic volume is the operator's to drive, with the
- * Traffic knobs and the pulse button.
+ * fabric-side differences. Lock contention uses calmer clients; the matched
+ * bidder-fault pair uses a shared profile tuned for stalls and recovery.
+ * Traffic volume is controlled with the Traffic knobs and pulse button.
  */
 
 import type { Experiment, Preset, SimulationConfig } from './types';
@@ -95,6 +96,11 @@ export function baseConfig(): SimulationConfig {
       poolSizePerDownstream: 10,
       requestTimeoutMs: 250,
       connectMs: 25,
+      circuitBreakerEnabled: false,
+      breakerFailureRatio: 0.5,
+      breakerMinSamples: 5,
+      breakerCooldownMs: 3000,
+      breakerSlowCallMs: 200,
     },
     downstreams: {
       count: 3,
@@ -126,6 +132,22 @@ function scenario(tune: (c: SimulationConfig) => void): SimulationConfig {
   const c = baseConfig();
   Object.assign(c.clients, SCENARIO_CLIENTS);
   tune(c);
+  return c;
+}
+
+/** Matched bidder-fault pair: only the fabric-side breaker differs. */
+function bidderScenario(enabled: boolean): SimulationConfig {
+  const c = baseConfig();
+  // A stalled bidder must outlast the client's deadline before Fabric can
+  // return a downstream-timeout HTTP error. This poisons the inbound socket
+  // and forces a TLS rebuild, demonstrating what the breaker prevents.
+  c.clients.clientTimeoutMs = 200;
+  c.downstreamPool.requestTimeoutMs = 350;
+  c.downstreamPool.circuitBreakerEnabled = enabled;
+  c.downstreamPool.breakerSlowCallMs = 120;
+  c.downstreams.responseTimeMedianMs = 60;
+  c.downstreams.responseTimeSigma = 0.2;
+  c.downstreams.errorRate = 0;
   return c;
 }
 
@@ -218,6 +240,18 @@ export const PRESETS: Preset[] = [
       c.fabric.connRateBurst = 40;
     }),
   },
+  {
+    id: 'bidder-unprotected',
+    name: 'Bidder without breaker',
+    description: 'Stall a bidder in Bidder health. Calls keep reaching it, deadlines tear down connections, and retries add load. Compare with Bidder circuit breaker under the same fault.',
+    config: bidderScenario(false),
+  },
+  {
+    id: 'bidder-breaker',
+    name: 'Bidder circuit breaker',
+    description: 'Stall a bidder in Bidder health. Its circuit opens and Fabric returns HTTP 503 on warm client connections during cooldown. Restore it; one healthy probe closes the circuit. Other bidders keep serving.',
+    config: bidderScenario(true),
+  },
 ];
 
 export function presetById(id: string): Preset {
@@ -232,6 +266,13 @@ export function presetById(id: string): Preset {
  * (the scenarios already share one client profile and traffic shape).
  */
 export const EXPERIMENTS: Experiment[] = [
+  {
+    id: 'bidder-breaker',
+    name: 'Bidder breaker off vs on',
+    description: 'Start, then stall any bidder in Bidder health (both sims). A keeps sending; B returns HTTP 503 during cooldown and lets outstanding work drain. Restore the bidder to watch the recovery probe. Compare timeouts, TLS, and CPU.',
+    a: 'bidder-unprotected',
+    b: 'bidder-breaker',
+  },
   {
     id: 'open-vs-shed',
     name: 'Wide open vs Shed early',

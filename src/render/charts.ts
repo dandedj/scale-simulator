@@ -37,7 +37,8 @@ const CHARTS: ChartDef[] = [
     title: 'FAILURES /s',
     series: [
       { label: 'timeout', color: SEMANTIC.timeout, value: (b) => b.timeouts * PER_SEC },
-      { label: 'error', color: SEMANTIC.error, value: (b) => b.errors * PER_SEC },
+      { label: 'other error', color: SEMANTIC.error, value: (b) => (b.errors - b.circuitErrors) * PER_SEC },
+      { label: '503', color: SEMANTIC.retry, value: (b) => b.circuitErrors * PER_SEC },
       { label: 'rejected', color: SEMANTIC.shed, value: (b) => b.rejected * PER_SEC },
     ],
   },
@@ -100,6 +101,15 @@ const CHARTS: ChartDef[] = [
   },
 ];
 
+const STANDARD_FAILURES: ChartDef = {
+  title: 'FAILURES /s',
+  series: [
+    { label: 'timeout', color: SEMANTIC.timeout, value: (b) => b.timeouts * PER_SEC },
+    { label: 'error', color: SEMANTIC.error, value: (b) => b.errors * PER_SEC },
+    { label: 'rejected', color: SEMANTIC.shed, value: (b) => b.rejected * PER_SEC },
+  ],
+};
+
 export class ChartRail {
   private charts: Array<{
     def: ChartDef;
@@ -132,12 +142,14 @@ export class ChartRail {
     }
   }
 
-  draw(sim: Simulation): void {
+  draw(sim: Simulation, bidderFocus = false): void {
     const buckets = sim.metrics.buckets;
     const windowStart = Math.max(0, sim.now - HISTORY_MS);
     for (const { def, ctx, w, h } of this.charts) {
       if (w === 0) continue;
-      drawChart(ctx, w, h, def, buckets, windowStart, HISTORY_MS, sim);
+      const showCircuits = bidderFocus || sim.cfg.downstreamPool.circuitBreakerEnabled || sim.metrics.totals.breakerTrips > 0;
+      const chart = def.title === 'FAILURES /s' && !showCircuits ? STANDARD_FAILURES : def;
+      drawChart(ctx, w, h, chart, buckets, windowStart, HISTORY_MS, sim);
     }
   }
 }

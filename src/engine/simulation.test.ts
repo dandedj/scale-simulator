@@ -682,3 +682,262 @@ describe('lock contention (serialization bottleneck)', () => {
     expect(peak).toBeGreaterThan(0.1);
   });
 });
+
+/** Wait for an observable transition, with a bounded simulation-time deadline. */
+function until(sim: Simulation, condition: () => boolean, limitMs = 10_000): void {
+  const end = sim.now + limitMs;
+  while (!condition() && sim.now < end) sim.step(2);
+  expect(condition()).toBe(true);
+}
+
+describe('fabric bidder circuit breaker', () => {
+  it.each([0, 1])('a stalled bidder tears down the client socket and its retry performs TLS (resumption=%s)', (resumption) => {
+    const sim = newSim('bidder-unprotected', (c) => {
+      // One warm socket and no competing arrivals make the causal chain
+      // observable: the retry must replace this exact connection.
+      c.clients.count = 1;
+      c.clients.requestRatePerSec = 1;
+      c.clients.poolSize = 1;
+      c.clients.retryJitter = false;
+      c.downstreams.count = 1;
+      c.downstreamPool.poolSizePerDownstream = 1;
+      c.fabric.tlsResumptionRate = resumption;
+    });
+    const client = sim.clients[0];
+    const bidder = sim.downstreams[0];
+    const inbound = client.conns[0];
+    const outbound = bidder.conns[0];
+    expect(sim.cfg.clients.clientTimeoutMs).toBeLessThan(sim.cfg.downstreamPool.requestTimeoutMs);
+    sim.setDownstreamStalled(0, true);
+    until(sim, () => [...sim.requests].some((r) => r.phase === 'atDownstream'));
+    const req = [...sim.requests].find((r) => r.phase === 'atDownstream')!;
+    expect(req.conn).toBe(inbound);
+    expect(req.dsConn).toBe(outbound);
+    sim.cfg.clients.requestRatePerSec = 0;
+    sim.rescheduleArrivals(); // all subsequent activity must come from the retry
+
+    until(sim, () => req.fate === 'timeout');
+    expect(sim.metrics.totals.timeouts).toBe(1);
+    expect(sim.metrics.totals.errors).toBe(0);
+    expect(inbound.state).toBe('closing');
+    expect(inbound.counted).toBe(false);
+    expect(req.conn).toBeNull();
+    expect(outbound.state).toBe('busy'); // bidder hasn't answered; its deadline is later
+    const cpuBeforeRetry = sim.fabricView().cpuUtilization;
+
+    until(sim, () => client.conns.some((c) => c.state === 'handshaking'));
+    const replacement = client.conns.find((c) => c.state === 'handshaking')!;
+    expect(replacement.id).not.toBe(inbound.id);
+    expect(replacement.resumed).toBe(resumption === 1);
+    expect(sim.metrics.totals.retries).toBe(1);
+    expect(sim.handshakesActive).toBe(1);
+    expect(sim.fabricView().cpuUtilization).toBeGreaterThan(cpuBeforeRetry);
+    until(sim, () => req.attempt === 1 && req.conn === replacement);
+    expect(sim.metrics.totals.tlsHandshakesCompleted).toBe(1);
+    expect(replacement.state).toBe('busy');
+
+    // The older outbound attempt still expires even after RequestSim is
+    // reused by the retry. Neither socket may be revived by a late answer.
+    until(sim, () => outbound.state === 'closing');
+    expect(bidder.inFlight).toBeGreaterThan(0);
+    run(sim, 2000);
+    expect(inbound.state).toBe('closing');
+    expect(outbound.state).toBe('closing');
+    expect(client.conns).not.toContain(inbound);
+    expect(bidder.conns).not.toContain(outbound);
+    expect(sim.fabricInFlight).toBe(0);
+    expect(bidder.breaker).toBe('closed');
+    expect(sim.metrics.totals.circuitErrors).toBe(0);
+  });
+
+  it('a bidder deadline closes the outbound socket and the next call establishes a replacement', () => {
+    const sim = newSim('bidder-unprotected', (c) => {
+      c.clients.count = 1;
+      c.clients.requestRatePerSec = 1;
+      c.clients.poolSize = 1;
+      c.clients.maxRetries = 0;
+      // Fabric's deadline fires first here. Its HTTP 504 preserves the
+      // inbound socket, but the timed-out outbound socket must still close.
+      c.clients.clientTimeoutMs = 1000;
+      c.downstreams.count = 1;
+      c.downstreamPool.poolSizePerDownstream = 1;
+    });
+    const client = sim.clients[0];
+    const bidder = sim.downstreams[0];
+    const inbound = client.conns[0];
+    const outbound = bidder.conns[0];
+    sim.setDownstreamStalled(0, true);
+    until(sim, () => [...sim.requests].some((r) => r.phase === 'atDownstream'));
+    const req = [...sim.requests].find((r) => r.phase === 'atDownstream')!;
+    sim.cfg.clients.requestRatePerSec = 0;
+    sim.rescheduleArrivals();
+    until(sim, () => req.fate === 'error');
+    expect(req.httpStatus).toBe(504);
+    expect(sim.metrics.totals.timeouts).toBe(0);
+    expect(outbound.state).toBe('closing');
+    expect(inbound.state).toBe('idle');
+    expect(bidder.inFlight).toBe(1); // caller timeout does not cancel bidder work
+
+    sim.setDownstreamStalled(0, false);
+    sim.cfg.clients.requestRatePerSec = 1;
+    sim.rescheduleArrivals();
+    until(sim, () => bidder.conns.some((c) => c.state === 'handshaking'));
+    const replacement = bidder.conns.find((c) => c.state === 'handshaking')!;
+    expect(replacement.id).not.toBe(outbound.id);
+    expect(sim.fabricView().cpuUtilization).toBeGreaterThan(0);
+    until(sim, () => sim.metrics.totals.successes > 0);
+    expect(bidder.conns).toContain(replacement);
+    expect(client.conns).toEqual([inbound]);
+    expect(sim.metrics.totals.tlsHandshakesCompleted).toBe(0); // no inbound rebuild needed
+  });
+
+  it('isolates one stalled bidder, stops forwarding and drains work during cooldown', () => {
+    const sim = newSim('bidder-breaker');
+    run(sim, 3000);
+    sim.setDownstreamStalled(1, true);
+    const ds = sim.downstreams[1];
+    until(sim, () => ds.breaker === 'open');
+    const forwarded = ds.forwarded;
+    const outstanding = ds.inFlight;
+    const others = sim.downstreams.filter((d) => d !== ds);
+    const healthySent = others.map((d) => d.forwarded);
+    expect(ds.queue).toHaveLength(0);
+    run(sim, 2500);
+    expect(ds.breaker).toBe('open');
+    expect(ds.forwarded).toBe(forwarded);
+    expect(ds.inFlight).toBeLessThan(outstanding);
+    expect(ds.circuitResponses).toBeGreaterThan(20);
+    others.forEach((d, i) => {
+      expect(d.breaker).toBe('closed');
+      expect(d.forwarded).toBeGreaterThan(healthySent[i]);
+    });
+  });
+
+  it('delivers HTTP 503 on reusable client connections without opening outbound connections', () => {
+    const sim = newSim('bidder-breaker', (c) => {
+      c.downstreams.count = 1;
+      c.clients.maxRetries = 0;
+      c.clients.poolSize = 1;
+      c.clients.clientTimeoutMs = 1000;
+      c.clients.requestRatePerSec = 5;
+      c.fabric.cpuCapacity = 100_000;
+    });
+    sim.setDownstreamStalled(0, true);
+    const ds = sim.downstreams[0];
+    until(sim, () => ds.breaker === 'open');
+    run(sim, 1100); // drain client deadlines and waiting requests from before opening
+    const inboundIds = sim.clients.flatMap((c) => c.conns.map((conn) => conn.id));
+    const outboundIds = ds.conns.map((c) => c.id);
+    const timeouts = sim.metrics.totals.timeouts;
+    const tls = sim.metrics.totals.tlsHandshakesCompleted;
+    run(sim, 1000);
+    expect(sim.metrics.totals.circuitErrors).toBeGreaterThan(20);
+    expect([...sim.requests].some((r) => r.httpStatus === 503 && r.fate === 'error')).toBe(true);
+    expect(sim.metrics.totals.timeouts).toBe(timeouts);
+    expect(sim.metrics.totals.tlsHandshakesCompleted).toBe(tls);
+    expect(sim.clients.flatMap((c) => c.conns.map((conn) => conn.id))).toEqual(inboundIds);
+    expect(ds.conns.map((c) => c.id)).toEqual(outboundIds);
+  });
+
+  it('admits exactly one half-open probe, reopens on failure, and closes after recovery', () => {
+    const sim = newSim('bidder-breaker');
+    const ds = sim.downstreams[0];
+    sim.setDownstreamStalled(0, true);
+    until(sim, () => ds.breaker === 'open');
+    const sent = ds.forwarded;
+    until(sim, () => ds.breaker === 'halfOpen');
+    until(sim, () => ds.forwarded > sent); // the single probe may need a new pool connection
+    expect(ds.forwarded).toBe(sent + 1);
+    expect(ds.probeInFlight).toBe(true);
+    run(sim, 150);
+    expect(ds.forwarded).toBe(sent + 1);
+    until(sim, () => ds.breaker === 'open');
+    expect(ds.trips).toBe(2);
+    expect(ds.cooldownUntil - sim.now).toBe(3000);
+    sim.setDownstreamStalled(0, false);
+    const sentBeforeRestore = ds.forwarded;
+    run(sim, 2900);
+    expect(ds.forwarded).toBe(sentBeforeRestore);
+    until(sim, () => ds.breaker === 'closed');
+    expect(ds.probeInFlight).toBe(false);
+    run(sim, 3000);
+    expect(ds.breaker).toBe('closed');
+    expect(ds.forwarded).toBeGreaterThan(sentBeforeRestore + 50);
+  });
+
+  it.each(['error', 'slow success'] as const)('opens on %s outcomes without requiring client timeouts', (fault) => {
+    const sim = baseSim((c) => {
+      c.downstreams.count = 1;
+      c.downstreams.errorRate = fault === 'error' ? 1 : 0;
+      c.downstreams.responseTimeMedianMs = 150;
+      c.downstreams.responseTimeSigma = 0;
+      c.downstreams.concurrencyCapacity = 100;
+      c.downstreamPool.poolSizePerDownstream = 30;
+      c.downstreamPool.circuitBreakerEnabled = true;
+      c.downstreamPool.breakerSlowCallMs = 100;
+      c.downstreamPool.requestTimeoutMs = 1000;
+      c.clients.clientTimeoutMs = 2000;
+      c.clients.maxRetries = 0;
+      c.fabric.cpuCapacity = 100_000;
+    });
+    until(sim, () => sim.downstreams[0].breaker === 'open');
+    expect(sim.metrics.totals.timeouts).toBe(0);
+    expect(sim.downstreams[0].trips).toBe(1);
+    if (fault === 'slow success') {
+      run(sim, 50);
+      expect(sim.metrics.totals.successes).toBeGreaterThan(0);
+    }
+  });
+
+  it('resumes immediately when disabled live, then permits a fresh trip when re-enabled', () => {
+    const sim = newSim('bidder-breaker');
+    const ds = sim.downstreams[0];
+    sim.setDownstreamStalled(0, true);
+    until(sim, () => ds.breaker === 'open');
+    const forwarded = ds.forwarded;
+    sim.cfg.downstreamPool.circuitBreakerEnabled = false;
+    run(sim, 1200);
+    expect(ds.breaker).toBe('closed');
+    expect(ds.forwarded).toBeGreaterThan(forwarded);
+    expect(ds.probeInFlight).toBe(false);
+    sim.cfg.downstreamPool.circuitBreakerEnabled = true;
+    until(sim, () => ds.breaker === 'open');
+  });
+
+  it('drains accounting after retries, cooldowns, and removing a stalled bidder', () => {
+    const sim = newSim('bidder-breaker');
+    sim.setDownstreamStalled(2, true);
+    run(sim, 5500);
+    sim.cfg.downstreams.count = 2;
+    sim.applyStructure();
+    sim.cfg.downstreams.count = 3;
+    sim.applyStructure();
+    expect(sim.downstreams[2].stalled).toBe(false);
+    sim.cfg.clients.requestRatePerSec = 0;
+    sim.cfg.clients.maxRetries = 0;
+    sim.rescheduleArrivals();
+    run(sim, 15_000);
+    expect(sim.fabricInFlight).toBe(0);
+    expect(sim.totalDsQueueDepth()).toBe(0);
+    expect(sim.requests.size).toBe(0);
+    expect(sim.downstreams.every((ds) => ds.inFlight === 0)).toBe(true);
+    expect(sim.downstreams[2].breaker).toBe('closed');
+  });
+
+  it('the matched demo reduces timeouts and TLS work under the same bidder stall', () => {
+    const a = newSim('bidder-unprotected');
+    const b = newSim('bidder-breaker');
+    for (const sim of [a, b]) {
+      run(sim, 5000);
+      sim.setDownstreamStalled(0, true);
+      run(sim, 6000);
+    }
+    const off = statsBetween(a, 7000, 11000);
+    const on = statsBetween(b, 7000, 11000);
+    expect(off.timeouts).toBeGreaterThan(50);
+    expect(on.timeouts).toBeLessThan(off.timeouts * 0.5);
+    expect(on.handshakesStarted).toBeLessThan(off.handshakesStarted * 0.5);
+    expect(b.downstreams[0].forwarded).toBeLessThan(a.downstreams[0].forwarded);
+    expect(on.successRate).toBeGreaterThan(off.successRate);
+  });
+});

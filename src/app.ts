@@ -9,7 +9,7 @@
  * Experience interface the shell drives.
  */
 
-import { applyOverrides, diff, LINK_KEYS, PANE_B_PREFIX, type LinkState } from './deeplink';
+import { applyOverrides, diff, PANE_B_PREFIX, type LinkState } from './deeplink';
 import type { Experience, ExperienceHosts, PlaybackController } from './experience';
 import { cloneConfig, experimentById, presetById, PRESETS } from './engine/presets';
 import { Simulation } from './engine/simulation';
@@ -17,24 +17,24 @@ import type { SimulationConfig } from './engine/types';
 import { ChartRail } from './render/charts';
 import { Renderer } from './render/renderer';
 import { ControlPanel, PANE_TAGS } from './ui/controls';
+import { resolveStormFocusLink, STORM_FOCUSES, stormFocusById, type StormFocusId } from './stormFocus';
 
 /** Default playback: 10x slow motion — a 150ms request takes 1.5s on screen. */
 const DEFAULT_TIME_SCALE = 0.1;
 /** Cap sim advancement per frame so a speed spike can't freeze the page. */
 const MAX_SIM_MS_PER_FRAME = 250;
 
-const SINGLE_HINT = 'Pick a scenario and tune the knobs first — traffic flows when you start.';
-const COMPARE_HINT = 'Tune each sim — A above, B below — then start. Both run on the same clock and traffic.';
-
 const COMPARE_HELP_HTML = `
   <div class="help-card">
     <h2>Comparison mode</h2>
     <ul>
       <li><b>Two sims, one clock.</b> SIM A (top) and SIM B (bottom) run in lockstep on the same virtual clock, each with its own charts and totals.</li>
+      <li><b>Focus modes.</b> Traffic surges, Kernel limits, Lock contention, and Bidder circuit breaker each bring their own scenarios and guidance. Switching focus starts a fresh run.</li>
       <li><b>Shared traffic.</b> The Traffic knobs — client count and request rate — apply to both sims, so they always see the same offered load. Speed, pause, and reset are shared too.</li>
       <li><b>Per-sim tuning.</b> The Clients, RTB Fabric, Downstream pools, and Downstreams groups edit one sim at a time — pick it with the SIM A / SIM B tabs in the Tuning panel. Client behavior (timeouts, retries, jitter, breakers) can differ between sims.</li>
-      <li><b>Scenarios.</b> A scenario button sets that sim's client, fabric &amp; downstream tuning; only the traffic shape applies to both. The scenarios share one client profile, isolating the fabric-side differences — compare them under the same pulse.</li>
+      <li><b>Scenarios.</b> A scenario button sets that sim's client, fabric &amp; downstream tuning; only the traffic shape applies to both. Matched experiment pairs hold client behavior constant to isolate each protection.</li>
       <li><b>A/B experiments.</b> The experiment cards in the Scenarios panel load a prefilled pair — one scenario into SIM A, another into SIM B — in one click.</li>
+      <li><b>Bidder faults.</b> STALL / RESTORE in Bidder health affect that bidder in both sims. The bidder breaker pair holds all settings except the fabric-side breaker constant.</li>
       <li><b>◉ PULSE surges both sims at once</b> — the same traffic spike, two responses.</li>
     </ul>
     <button id="help-dismiss" class="btn">GOT IT</button>
@@ -59,8 +59,9 @@ export class StormExperience implements Experience {
 
   private panes: Pane[] = [];
   private compare = false;
+  private focus = STORM_FOCUSES[0];
   /** Scenario each pane started from, so a link can encode only the difference. */
-  private linkScenario: Array<string | null> = [null, null];
+  private linkScenario: Array<string | null> = [PRESETS[0].id, null];
   private controls!: ControlPanel;
   private playback!: PlaybackController;
   private hosts!: ExperienceHosts;
@@ -87,6 +88,7 @@ export class StormExperience implements Experience {
 
     this.controls = new ControlPanel(hosts.side, hosts.header, {
       getSims: () => this.panes.map((p) => p.sim),
+      setFocus: (id) => this.setFocus(id),
       loadPreset: (id) => {
         this.linkScenario = [id, null];
         this.resetPanes([cloneConfig(presetById(id).config)]);
@@ -108,6 +110,7 @@ export class StormExperience implements Experience {
         const sims =
           target === 'all' ? this.panes.map((p) => p.sim) : this.panes[target] ? [this.panes[target].sim] : [];
         for (const sim of sims) {
+          sim.syncDownstreamBreakers();
           if (kind === 'rate') sim.rescheduleArrivals();
           if (kind === 'structure') sim.applyStructure();
         }
@@ -117,7 +120,7 @@ export class StormExperience implements Experience {
       showCompareHelp: () => this.helpEl.classList.remove('hidden'),
     });
 
-    this.playback.setStartHint(SINGLE_HINT);
+    this.syncFocusUI();
   }
 
   unmount(): void {
@@ -136,8 +139,8 @@ export class StormExperience implements Experience {
 
   render(): void {
     for (const p of this.panes) {
-      p.renderer.draw(p.sim);
-      p.charts.draw(p.sim);
+      p.renderer.draw(p.sim, this.focus.id === 'bidder');
+      p.charts.draw(p.sim, this.focus.id === 'bidder');
     }
     this.controls.update();
     this.updateHud();
@@ -153,6 +156,29 @@ export class StormExperience implements Experience {
 
   onResume(): void {
     this.helpEl.classList.add('hidden');
+  }
+
+  private syncFocusUI(): void {
+    this.controls.setFocus(this.focus, this.linkScenario.filter((id): id is string => !!id));
+    this.playback.setStartHint(this.focus.startHint + (this.compare ? ' Both panes share the clock and fault controls.' : ''));
+  }
+
+  private setFocus(id: StormFocusId): void {
+    const focus = stormFocusById(id);
+    if (!focus || focus.id === this.focus.id) return;
+    this.focus = focus;
+    if (this.compare && focus.experiments.length > 0) {
+      this.applyExperiment(focus.experiments[0]);
+    } else {
+      this.compare = false;
+      this.linkScenario = [focus.defaultPreset, null];
+      this.resetPanes([cloneConfig(presetById(focus.defaultPreset).config)]);
+      this.controls.setCompareUI(false);
+      this.controls.setActivePreset(focus.defaultPreset);
+    }
+    this.helpEl.classList.add('hidden');
+    this.syncFocusUI();
+    this.hosts.side.scrollTop = 0;
   }
 
   // -- HUD + overlays the experience owns --------------------------------------
@@ -249,9 +275,11 @@ export class StormExperience implements Experience {
     // Entering: B starts as a clone of A. Leaving: A (the top pane) survives.
     const cfgA = cloneConfig(this.panes[0].sim.cfg);
     this.resetPanes(on ? [cfgA, cloneConfig(cfgA)] : [cfgA]);
-    this.controls.setCompareUI(on);
+    this.linkScenario[1] = on ? this.linkScenario[0] : null;
+    this.controls.setCompareUI(on, this.linkScenario);
+    if (!on) this.controls.setActivePreset(this.linkScenario[0]);
     this.helpEl.classList.toggle('hidden', !on);
-    this.playback.setStartHint(on ? COMPARE_HINT : SINGLE_HINT);
+    this.syncFocusUI();
   }
 
   /**
@@ -291,12 +319,12 @@ export class StormExperience implements Experience {
     const entering = !this.compare;
     this.compare = true;
     this.resetPanes([a, b]);
+    this.controls.setCompareUI(true, [exp.a, exp.b]);
     if (entering) {
-      this.controls.setCompareUI(true);
       this.helpEl.classList.remove('hidden');
-      this.playback.setStartHint(COMPARE_HINT);
     }
     this.controls.setActiveExperiment(exp);
+    this.syncFocusUI();
   }
 
 
@@ -312,6 +340,7 @@ export class StormExperience implements Experience {
     const baseFor = (id: string | null) => (id ? presetById(id).config : PRESETS[0].config);
     return {
       mode: '',
+      focus: this.focus.id,
       scenario: idA,
       scenarioB: this.compare ? idB : null,
       compare: this.compare,
@@ -322,15 +351,8 @@ export class StormExperience implements Experience {
 
   /** Restore a linked configuration before the first frame. */
   applyDeepLink(params: URLSearchParams): void {
-    const wantCompare = params.get(LINK_KEYS.compare) === '1';
-    const idA = params.get(LINK_KEYS.scenario);
-    const idB = params.get(LINK_KEYS.scenarioB);
-    // An absent or unrecognised id falls back to the default scenario — and is
-    // named as that scenario, since that is the config actually loaded. Calling
-    // it "custom" would claim an edit nobody made.
-    const known = (id: string | null) => (id && PRESETS.some((p) => p.id === id) ? id : PRESETS[0].id);
-    const a = known(idA);
-    const b = known(idB);
+    const { focus, compare: wantCompare, a, b } = resolveStormFocusLink(params);
+    this.focus = focus;
     const cfgA = cloneConfig((a ? presetById(a) : PRESETS[0]).config);
     applyOverrides(cfgA, params, '');
     const cfgs = [cfgA];
@@ -344,6 +366,7 @@ export class StormExperience implements Experience {
     this.resetPanes(cfgs);
     this.controls.setCompareUI(wantCompare, [a, b]);
     if (!wantCompare) this.controls.setActivePreset(a);
+    this.syncFocusUI();
   }
 
   private updateHud(): void {

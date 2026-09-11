@@ -46,7 +46,8 @@ one — tune anything and copy it, or press **🔗 LINK** to copy it directly:
 ```
 
 A link is a **scenario plus what differs from it**, not a dump of every field,
-so it stays short and stays readable. Reserved keys: `m` (mode), `s` / `s2`
+so it stays short and stays readable. Reserved keys: `m` (simulator), `focus`
+(Connection Storm focus mode), `s` / `s2`
 (scenario per pane), `cmp` (comparison mode), `run` (skip the start gate).
 Every other key is a dot-path into that mode's config; prefix one with `b.` to
 aim it at pane B. An unknown path is ignored, so an old link degrades rather
@@ -120,6 +121,7 @@ CPU contention stretches everything → more timeouts. The control mechanisms:
 | Accept-rate shedding | A per-server, in-memory **token bucket** at TCP accept: new connections refill it at the accept-rate limit (with a burst allowance), and when it runs dry, connections are **shed with an RST** at accept — before the connection-limit check and before any TLS work. Unlike the connection limit (a cap on *concurrent* connections) or the TLS permit cap (a cap on *concurrent* handshakes), this caps the *rate* of new connections, throttling handshake demand at the source. The cheapest rejection there is, and the most direct defense against a connection storm. |
 | TLS error pacing | When a connection is shed at TLS admission, the RST is held for the pacing delay (typically 0–5ms, up to 100ms) before being sent, so shed clients don't learn — and reconnect — in lockstep. The held connection stays live for the delay and carries a small trickle of fabric CPU, so a long hold under a heavy shed is not free. Off by default — at this scale it has little effect on the storm; it stays an opt-in knob. |
 | TLS session resumption | A configurable share of handshakes resume a prior session, skipping most of the asymmetric crypto. |
+| Fabric bidder circuit breaker | Per-bidder errors, deadlines, and slow calls open a circuit. Fabric returns **HTTP 503** on reusable client connections during cooldown, clears queued calls, and admits one recovery probe afterward. Already-sent work drains. |
 | Client circuit breaker | A client that sees sustained failures stops sending entirely, removing its load until a half-open probe succeeds. |
 | Locks (contention) | User-defined serialization points (mutexes / `Arc<Mutex<…>>`) the fabric holds around shared state — e.g. the max-connections counter. Each is a single-server FIFO with a hold time; the wait it imposes is added to latency but **consumes no CPU**. Under load the lock — not the CPU — becomes the wall. See [Locks](#locks-modeling-serialization-bottlenecks). |
 
@@ -179,9 +181,31 @@ while **FABRIC CPU %** sits low.
 
 ## Scenarios
 
-Each scenario is a **RTB Fabric configuration** — they vary only the fabric, not
-the load. Traffic is yours to drive: the Traffic knobs (client count and rate)
-and the **◉ PULSE** button. Five of the six share one fixed, deliberately
+The **Scenario focus** selector inside Connection Storm organizes the page into
+four modes. **Traffic surges** is the default; the bidder breaker is one focused
+scenario among the others:
+
+| Focus mode | Scenarios and what to watch |
+|---|---|
+| Traffic surges | Wide open, Shed early, Rate limited, and Well tuned. Pulse traffic and compare timeouts, reconnects, TLS pressure, CPU and recovery. |
+| Kernel limits | Kernel limited versus Wide open. Pulse traffic and watch the accept queue, descriptor ceiling, `drop·acceptq` and `emfile`. |
+| Lock contention | Lock contention. Watch latency and lock saturation alongside CPU; raise Representative QPS or fire a pulse. |
+| Bidder circuit breaker | Bidder without breaker versus Bidder circuit breaker. Stall/restore a bidder and watch Fabric’s cooldown, HTTP 503 responses and recovery probe. |
+
+Each focus brings its scenarios, comparisons, instructions, and relevant tuning
+group forward. Bidder fault controls appear in the bidder focus. Other modes
+show ordinary bidder service details and omit inactive circuit counters.
+Switching focus starts a fresh run and clears transient faults. If comparing,
+it loads that focus’s first comparison pair; Lock contention starts with its
+single scenario. All tuning groups remain available for custom experiments.
+
+Share a focus directly with `?m=storm&focus=surge`, `focus=kernel`, `focus=locks`,
+or `focus=bidder`. Add `cmp=1` to load a focus’s comparison pair. Existing
+scenario links without `focus` retain their configurations and infer the
+appropriate focus automatically.
+
+Traffic is yours to drive: the Traffic knobs (client count and rate)
+and the **◉ PULSE** button. The five pulse scenarios share one deliberately
 aggressive client profile (a generous pool, a tight deadline, three un-jittered
 retries, no client breaker), so switching scenarios changes *only* the fabric
 and the same pulse exposes how each configuration responds. They are calm at
@@ -211,7 +235,75 @@ baseline; the pulse is what reveals the difference.
   an accept-rate backstop: it absorbs the surge with little shedding and recovers
   fast. The reference — layered, modest protections instead of one big limit.
 
-Every run is deterministic for a given seed: a demo replays identically.
+- **Bidder without breaker / Bidder circuit breaker** — a matched pair for
+  selective bidder stalls. They share client and bidder settings; only the
+  Fabric bidder breaker differs.
+
+Every run is deterministic for a given seed and the same timed fault actions.
+
+## Bidder circuit breakers
+
+Within **Connection Storm**, choose the **Bidder circuit breaker** focus,
+then click **COMPARE BREAKER OFF / ON** in the
+**Bidder health** panel (or select the **Bidder circuit breaker** scenario for
+one pane). Press **START**, then **STALL** next to any bidder. The fault applies
+to that bidder in both comparison panes. Increase playback speed to watch the
+full cycle faster; all countdowns use simulation time.
+
+Stalling makes new calls take at least 1.5s (or 20× their sampled service time,
+including overload). Existing work retains its sampled duration. A stalled
+bidder accumulates work even after callers time out. The protected Fabric
+opens only that bidder’s circuit when unhealthy outcomes meet the minimum
+samples and trip ratio in a roughly 2s rolling window. Errors, downstream
+queue/call deadlines, and completed calls at or above the slow-call threshold
+count as unhealthy, including calls whose clients have already retried.
+
+The matched bidder scenarios deliberately set the **client deadline to 200ms**
+and **Fabric’s bidder deadline to 350ms**. With the breaker off, a stalled
+bidder outlasts both: the client times out first, tears down its client→Fabric
+connection, and needs a new TLS handshake when it cannot reuse another warm
+socket. Retries add traffic and TLS crypto loads the shared Fabric CPU, which
+can slow healthy traffic too. Session resumption makes a replacement handshake
+cheaper; it still requires a new connection and handshake. The later 350ms
+outbound deadline also closes the Fabric→bidder socket, even if the client has
+already retried. Future calls must replace that socket. Run totals include
+**TLS completed** for client→Fabric handshakes, including resumed handshakes.
+
+Timeout ordering matters when tuning: if Fabric can return an HTTP 504 before
+the client deadline, the client connection survives while the timed-out
+outbound connection still closes. An open circuit avoids making that outbound
+call altogether and returns HTTP 503 promptly instead.
+
+During cooldown, requests targeting that bidder receive **HTTP 503 Service
+Unavailable** from Fabric. They are neither forwarded nor queued, and opening
+clears the existing queue with the same response. Client connections remain
+reusable when the HTTP response arrives before their deadline. Idle outbound
+connections also remain intact. Calls already sent still finish or time out;
+an actual outbound timeout still closes that socket. Circuit-generated 503s
+do not feed the breaker’s health window. Clients retain their configured retry
+policy; each attempt uses the existing random bidder selection.
+
+After cooldown, the next request targeting that bidder claims the only
+**half-open probe**. Other targeted requests still get 503 until it completes.
+A healthy probe closes the circuit and clears old health samples; a failed or
+slow probe opens a fresh cooldown. Click **RESTORE** to remove the stall. This
+does not bypass cooldown or erase outstanding work, so the recovery probe
+still has to prove the bidder can serve traffic again. Removing new traffic
+also lets an overwhelmed bidder’s outstanding work drain.
+
+Watch each bidder’s **working**, **sent**, and **HTTP 503** counters: sent stays
+flat during cooldown while working falls. The board shows its state and
+countdown. Run totals count received circuit 503s as a subset of errors, and
+the failure chart separates them from other errors. Compare client timeouts,
+TLS handshakes, CPU and goodput across the two panes. The **Bidder circuit
+breaker** tuning group exposes enable, failure ratio, minimum samples,
+slow-call threshold, and cooldown separately from the client-side breaker.
+Changing cooldown affects the next opening; disabling resets circuits live.
+
+Deep links: `?m=storm&s=bidder-breaker` for one pane, or
+`?m=storm&cmp=1&s=bidder-unprotected&s2=bidder-breaker` for the comparison.
+Breaker settings are shareable via the usual `downstreamPool.*` overrides.
+Live STALL/RESTORE actions are transient and clear on reset or scenario changes.
 
 ## Comparison mode
 
@@ -223,8 +315,8 @@ behavior (timeout, RTT, retries, jitter, breakers) and the RTB Fabric,
 downstream-pool, and downstream knobs are per-sim, selected with the
 SIM A / SIM B tabs in the Tuning panel. A scenario button applies the whole
 preset — clients included — to its sim, propagating only the traffic shape
-to both. Because the scenarios share one fixed client profile (Lock contention
-aside), picking a different scenario per pane isolates the fabric-side
+to both. Because the pulse scenarios share one fixed client profile,
+picking a different pulse scenario per pane isolates the fabric-side
 difference under the same pulse — e.g. *Wide open* vs *Rate limited*, or
 *Shed early* vs *Kernel limited*. The **A/B experiments** cards in the Scenarios
 panel load those pairings in one click, entering comparison mode and setting both
@@ -276,8 +368,8 @@ beyond noise," not precise p-values.
   pacing and accept-rate shedding on/off).
 - **Breaker dots**: when a client's circuit breaker is enabled it shows its
   state — green dot closed; orange arc = open with cooldown progress; an orange
-  ring while its half-open probe is out. The fabric does not circuit-break
-  downstreams, so bidder nodes carry no breaker dot.
+  ring while its half-open probe is out. Bidder nodes separately show the
+  Fabric-side circuit state, cooldown, and HTTP 503 count in an amber card.
 - **The graveyard**: failures pile up under the fabric and settle downward as
   they fade. Squares are request fates (red timeout, orange rejection, yellow
   error); hollow rings are TLS-permit sheds; hollow triangles are
@@ -298,7 +390,7 @@ beyond noise," not precise p-values.
 
 The engine (`src/engine/`) is renderer-agnostic; the renderer and charts only
 read public simulation state. To add a component to the connection-storm model
-(e.g., a sidecar rate limiter, retry token buckets, a downstream breaker):
+(e.g., a sidecar rate limiter or retry token buckets):
 
 1. Add config to `types.ts`, defaults to `presets.ts`.
 2. Model it in `simulation.ts` (schedule events via `queue`, CPU work via

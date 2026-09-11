@@ -140,7 +140,7 @@ const LANES: Lane[] = [
         n: '10',
         title: 'Route to a downstream (random IP)',
         value: (c) => `${c.downstreams.count} downstreams · pool ${c.downstreamPool.poolSizePerDownstream} · timeout ${c.downstreamPool.requestTimeoutMs}ms`,
-        how: 'Random IP selection across all downstreams — the fabric does not circuit-break or eject them. Uses an idle pooled connection or opens one (connect time), else the request waits in that downstream’s time-bounded queue.',
+        how: 'Random target selection across all bidders. When the optional bidder breaker is open, Fabric returns HTTP 503 without forwarding. Otherwise it uses an idle pooled connection, opens one, or waits in that bidder’s time-bounded queue.',
         outcome: { kind: 'rst', text: 'queue wait + call past the downstream timeout → error returned + the outbound connection is poisoned' },
       },
       {
@@ -180,6 +180,7 @@ const FAILURES: FailRow[] = [
   { tag: 'drop·acceptq', cls: 'ov-drop', level: 'connection', cause: 'Kernel accept queue overflowed → silent drop (SYN retransmit) or RST (opt-in).' },
   { tag: 'emfile', cls: 'ov-emfile', level: 'connection', cause: 'File-descriptor ceiling hit → accept()/connect() fails; connection withers (opt-in).' },
   { tag: 'timeout', cls: 'ov-timeout', level: 'request', cause: 'Client deadline expired on a connection → the connection is poisoned (torn down).' },
+  { tag: 'circuit 503', cls: 'ov-error', level: 'request', cause: 'Fabric bidder circuit open or probe occupied → HTTP 503; no new bidder traffic. A response received before the client deadline preserves its connection.' },
   { tag: 'error', cls: 'ov-error', level: 'request', cause: 'Downstream error, or fabric→downstream timeout, returned to the client.' },
   { tag: 'rejected', cls: 'ov-reject', level: 'request', cause: 'Client-side: no connection in time, or the client’s own circuit breaker is open.' },
 ];
@@ -189,7 +190,7 @@ const ASSUMPTIONS: string[] = [
   'One client deadline per attempt traps both the connection build (handshake included) and the request; a timeout poisons (tears down) the connection (HTTP/1.1).',
   'No application TLS queue — only the bounded permit wait, then an RST. The kernel accept queue is a separate, earlier layer.',
   'No request-level admission control and no fixed downstream-queue size — the downstream queue is bounded only by time (the downstream timeout).',
-  'The fabric does not circuit-break or eject downstreams: routing is random IP across all of them; a slow or erroring bidder keeps its share, bounded only by the per-call timeout. The client→fabric breaker is real and optional.',
+  'The optional Fabric bidder breaker tracks errors, deadlines and slow calls independently per bidder. Open circuits return HTTP 503 on reusable client connections during cooldown. One half-open probe resumes traffic if healthy. Already-sent work drains; timed-out outbound connections still close. The separate client→fabric breaker remains optional.',
   'A connection carries one in-flight request at a time and is reused across retries; pools are pre-warmed at start (a cold start is its own storm, excluded from the presets).',
   'Locks model serialization orthogonal to CPU (wait, not compute), scaled to a representative per-server QPS so a µs-scale lock is visible at demo rates.',
 ];

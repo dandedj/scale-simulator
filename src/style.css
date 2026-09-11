@@ -2217,3 +2217,37 @@ input[type='range']::-moz-range-thumb {
 .ref-info b {
   color: var(--text-dim);
 }
+
+/* Focus modes within Connection Storm. */
+.mode-storm [hidden] { display: none !important; }
+.storm-focus-options { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.storm-focus-button {
+  padding: 9px 8px;
+  min-height: 42px;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-raised);
+  color: var(--text);
+  font: 600 13px var(--font-display);
+  letter-spacing: 0.4px;
+  cursor: pointer;
+}
+.storm-focus-button:hover { border-color: var(--text-dim); }
+.storm-focus-button.active { border-color: var(--info); color: var(--info); box-shadow: inset 0 0 0 1px var(--info); }
+.storm-focus-button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.storm-focus-description, .storm-focus-instruction { font-size: 11px; line-height: 1.55; margin-top: 10px; }
+.storm-focus-description { color: var(--text-dim); }
+.storm-focus-instruction { color: var(--text); border-left: 2px solid var(--info); padding-left: 9px; }
+.storm-focus .scenario-note { margin: 9px 0 0; }
+.mode-storm .preset-grid.single-preset { grid-template-columns: 1fr; }
+
+/* Bidder fault controls appear only in the bidder focus, including in comparison. */
+.bidder-health .scenario-note { margin-top: 0; color: var(--text-dim); }
+.bidder-compare { margin-bottom: 10px; width: 100%; }
+.bidder-list { display: grid; gap: 8px; }
+.bidder-health-row { border: 1px solid var(--border); padding: 8px; border-radius: 5px; }
+.bidder-health-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.bidder-health-status { white-space: pre-line; font-size: 10px; line-height: 1.7; margin-top: 5px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.bidder-health-status[data-state="open"],
+.bidder-health-status[data-state="halfOpen"] { color: var(--warn); }

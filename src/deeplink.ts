@@ -15,6 +15,7 @@
 /** Reserved keys; everything else in a link is a config override path. */
 export const LINK_KEYS = {
   mode: 'm',
+  focus: 'focus',
   scenario: 's',
   scenarioB: 's2',
   compare: 'cmp',
@@ -118,6 +119,8 @@ export const PROBE_STRING = '__probe__';
 
 export interface LinkState {
   mode: string;
+  /** Optional focus within a simulator, independent of engine configuration. */
+  focus?: string;
   scenario?: string | null;
   scenarioB?: string | null;
   compare?: boolean;
@@ -131,6 +134,7 @@ export interface LinkState {
 export function encode(state: LinkState): string {
   const p = new URLSearchParams();
   p.set(LINK_KEYS.mode, state.mode);
+  if (state.focus) p.set(LINK_KEYS.focus, state.focus);
   if (state.scenario) p.set(LINK_KEYS.scenario, state.scenario);
   if (state.compare) {
     p.set(LINK_KEYS.compare, '1');
