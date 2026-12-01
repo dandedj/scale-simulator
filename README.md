@@ -1,6 +1,6 @@
 # RTB Fabric Simulators
 
-Four browser-based simulations of RTB Fabric behavior under load,
+Five browser-based simulations of RTB Fabric behavior under load,
 switched with the **☰** nav in the header:
 
 - **Connection Storm** — TLS connection retry storms in a high-throughput RTB
@@ -20,9 +20,13 @@ switched with the **☰** nav in the header:
   drop when capacity can't be added fast enough, and the scale rate the
   autoscaling pipeline (detection → provision → boot → health → DNS → client
   pickup) can actually achieve. See [Scaling](#scaling) below.
+- **Tokio Runtimes** — a global runtime for TCP accepts and background work,
+  with dedicated threads driving independent current-thread runtimes. Follow
+  bounded dispatch, future polling, I/O wakeups, and blocking work. See
+  [Tokio runtimes](#tokio-runtimes) below.
 
 The connection-storm model is described first; the DNS, Outbound Pools, and
-Scaling models have their own sections at the end. All four share the shell (one playback clock, the
+Scaling and Tokio models have their own sections at the end. All five share the shell (one playback clock, the
 start gate, the comparison mode) and the engine primitives (event queue, seeded
 RNG, the strip charts).
 
@@ -1053,3 +1057,155 @@ and playback-speed determinism.
 - Scale-in, instance termination, and predictive scaling are out of scope —
   overshoot is reported but never reclaimed. ECS's fixed 15-minute
   post-scale-out scale-in hold is out of scope for the same reason.
+
+## Tokio runtimes
+
+Open **☰ → Tokio Runtimes** or `?m=tokio`. This mode assumes one application-owned
+multi-thread global runtime for TCP accepts and background jobs, plus one
+continuously driven current-thread runtime on each dedicated worker thread,
+one per modeled core. The accept runtime is distinct from the per-core runtimes.
+The board shows each runtime boundary, runnable queues, pending I/O, bounded
+handoff channels, the global blocking pool, and a thread activity timeline.
+
+The connection path is **TCP backlog → global accept task → bounded mpsc →
+destination receiver → request poll → Pending I/O → driver → wake → response
+poll → Pending write → driver/wake → final write → kernel/network → client**.
+Every connection carries one request. A task stays on the runtime where it was
+spawned. The global runtime's workers can share its runnable tasks; separate
+local runtimes cannot steal each other's work. An I/O wait occupies no thread,
+but an arbitrary synchronous call or CPU loop keeps its worker until it returns.
+The cooperative scenario explicitly splits CPU work and yields in application
+code; its chunk-size setting is not Tokio's internal cooperative budget.
+
+Try these experiments:
+
+- **Follow a busy request** (default): after one second of background load, an
+  ordinary request is traced through every stage. It gets no scheduling priority.
+  A 32-slot handoff channel absorbs the blocked core's burst. Lower it to see
+  admission failure instead of a completed journey.
+- **Cooperative work**: watch local 1 alternate heavy CPU chunks with requests.
+- **Block one local runtime**: local 1's channel and ready queue grow while the
+  other runtimes progress. Inject another job to make the effect immediate.
+- **COMPARE INLINE / OFFLOAD**: the same workload and arrival clock, with one
+  pane using a long poll and the other using `global_handle.spawn_blocking`.
+  Awaiting the returned `JoinHandle` releases the calling async thread. Its
+  completion wakes the original runtime. Reduce blocking threads or increase
+  job frequency to expose the blocking pool's own queue.
+- **Block the accept runtime**: a single global worker delays accepts while
+  local threads can be idle. Add a second global worker to restore progress.
+- **Uneven local load / Alternative: shared**: compare fixed routing with shared
+  execution. These presets use the same total async thread count and request
+  CPU cost, but place tasks differently.
+
+Each pane reports completed/in-flight connections, drops and channel closes,
+maximum readiness-to-poll delay, response latency, and queue history. Charts
+use shared vertical scales when comparing. The p95 response chart samples only
+completed requests in each 100 ms bucket; it is not a timeout or SLO metric.
+Settings restart both panes at time zero; panes can be tuned independently.
+Pause, reset, playback speed, injection, and deep links all work in this mode:
+
+```
+?m=tokio&s=global-blocked&globalThreads=2
+?m=tokio&s=local-blocked&cmp=1&s2=offloaded&run=1
+?m=tokio&s=local-blocked&cmp=1&s2=offloaded&b.blockingThreads=1
+?m=tokio&s=request-under-load&socketDriver=accept
+```
+
+### Following one request
+
+**FOLLOW REQUEST** adds one ordinary connection to the existing workload in each
+pane and pins its history. **NEXT STAGE** advances to the selected pane's next
+request transition while all competing tasks and the other pane advance on the
+same clock (up to ten simulated seconds per click). It does not fast-track the
+request. Starting from a completed trace follows a new request. Playback pauses
+when all followed requests finish by default; uncheck that option to keep running.
+
+The inspector separates queueing, CPU polls, I/O waits, cross-thread notification,
+and response delivery. Each trace row captures its execution location, queue
+position, other task count, occupied workers, and retained application memory.
+Select a row to inspect that historical state. Completed and rejected histories
+stay pinned; the background log and short thread timeline can continue rolling.
+White timeline segments identify the followed request's polls among other work.
+
+The accept task publishes a socket descriptor through a bounded mpsc channel.
+The destination receiver spawns a new request task; the accept task itself never
+migrates. Socket-driver ownership is configurable: destination re-registration,
+or the original accept driver sending wakeups across runtimes. A driver needs a
+worker between polls to observe readiness. A long poll can therefore delay the
+driver, a receiver, or a runnable continuation; these appear as distinct stages.
+
+### Memory and core locality
+
+The memory panel accounts for allocations owned by each runtime in one shared
+process address space: fixed runtime/core app state, futures, connection contexts,
+occupied channel slots, and request/response buffers. A pending future consumes
+no thread time but retains its state and buffers. Response construction allocates
+a second buffer, and both remain through a blocked socket write. Application
+memory is released after the final write poll, before client delivery completes.
+The request inspector reports peak retained KiB and KiB·ms (memory × lifetime).
+
+The displayed core working set is retained app data compared with an adjustable
+effective cache budget. It is not actual cache residency, a RAM ceiling, or a
+simulation of cache misses. Moving socket ownership publishes a small descriptor;
+it does not copy a request buffer or migrate physical pages. Queue publication and
+remote wakeups require cross-core synchronization. Core affinity is assumed by
+the model; Tokio does not establish it automatically. NUMA placement, allocator
+retention and physical-core competition are outside this model.
+
+All memory sizes are illustrative: configurable future state and buffers, 256 KiB
+bookkeeping per runtime, configurable duplicated app state per core, 1 KiB per
+accepted connection context, 64 B per occupied handoff slot or notification, and
+16 KiB kernel allowance per live connection. A separate 512 KiB virtual stack
+budget per async thread plus maximum blocking thread is shown; this is not RSS
+and is not added to heap allocation. Cache budgets also do not count toward RAM.
+The simulated cross-thread notification delay is a tunable teaching parameter,
+not a hardware measurement. No cache-based latency penalty is invented.
+
+### Implementation assumptions
+
+This is a deterministic teaching simulation, not an execution trace of Tokio
+or a throughput predictor. One FIFO ready queue per runtime abstracts Tokio's
+local/injection queues, work stealing, and LIFO slots. The scheduler executes
+whole polls; it never preempts a task. External readiness waits until its registered
+driver has a worker between polls. Exact event-check intervals and driver CPU
+cost are omitted. OS readiness-to-poll delay includes driver wait, cross-runtime
+notification, and runnable-queue wait.
+Threads have independent capacity: OS scheduling and competition for physical
+CPU cores are outside the model. Durations are illustrative.
+
+Handoff uses an application policy of `try_send` and close on a full bounded
+channel. `send().await` would instead backpressure the accept loop. The receiver
+also limits active requests; background/heavy jobs have an application admission
+cap. These are explicit application limits, not Tokio scheduler limits. The
+modeled TCP backlog drops overflow without modeling TCP retransmits or SYN queues.
+
+The default re-registers sockets on the destination runtime's I/O driver using
+`into_std` before dispatch and `from_std` inside the receiving runtime. The
+`socketDriver=accept` alternative keeps registration on the accept runtime.
+Simply moving an existing Tokio socket does not transfer its driver registration.
+The global runtime stays alive. All current-thread runtimes are continuously
+driven via `Runtime::block_on`; merely creating a runtime or entering its
+context does not drive it. `LocalSet` / `spawn_local` is needed for `!Send` tasks;
+choosing a current-thread scheduler alone does not relax `tokio::spawn` bounds.
+
+Offloading explicitly uses the global runtime's handle and its blocking pool.
+Each runtime otherwise owns its own blocking pool. The simulation omits thread
+creation costs and lets started blocking jobs run to completion. Offloading
+CPU work still requires capacity planning; it does not create physical CPU.
+
+The model's invariants cover connection conservation, bounded admission,
+Pending/wake behavior, isolation, nonconcurrent task polling, offload completion,
+frame-size determinism, malformed-link handling, and preset outcomes. Request
+tests also cover complete/rejected histories, latency accounting, cross-runtime
+wakes, driver starvation, no probe priority, buffer lifetimes, and memory release.
+
+### Tokio sources
+
+- [Runtime scheduling and drivers](https://docs.rs/tokio/latest/tokio/runtime/index.html)
+- [Current-thread runtimes and block_on](https://tokio.rs/tokio/topics/bridging)
+- [Handle::spawn and Handle::spawn_blocking](https://docs.rs/tokio/latest/tokio/runtime/struct.Handle.html)
+- [Blocking work and pool capacity](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)
+- [mpsc across runtimes](https://docs.rs/tokio/latest/tokio/sync/mpsc/index.html)
+- [TcpStream conversion and I/O context](https://docs.rs/tokio/latest/tokio/net/struct.TcpStream.html)
+- [Linux NUMA memory policy and physical page placement](https://docs.kernel.org/admin-guide/mm/numa_memory_policy.html)
+- [Cross-CPU memory ordering](https://docs.kernel.org/core-api/wrappers/memory-barriers.html)

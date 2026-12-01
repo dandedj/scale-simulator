@@ -11,6 +11,7 @@ import { StormExperience } from './app';
 import { DnsExperience } from './dns/experience';
 import { PoolExperience } from './pools/experience';
 import { ScalingExperience } from './scaling/experience';
+import { TokioExperience } from './tokio/experience';
 import { encode, LINK_KEYS, readParams, writeUrl } from './deeplink';
 import type { Experience, ExperienceDef, ExperienceHosts, PlaybackController } from './experience';
 import { ReferenceExperience } from './reference';
@@ -45,6 +46,12 @@ const EXPERIENCES: ExperienceDef[] = [
     label: '↗ Scaling',
     subtitle: 'autoscaling ramp-up simulator',
     create: () => new ScalingExperience(),
+  },
+  {
+    id: 'tokio',
+    label: '⇌ Tokio Runtimes',
+    subtitle: 'global and per-thread runtime simulator',
+    create: () => new TokioExperience(),
   },
   {
     id: 'reference',
@@ -109,7 +116,8 @@ export class Shell {
     this.startBtn.addEventListener('click', () => this.setPaused(false));
 
     window.addEventListener('keydown', (e) => {
-      if (e.code === 'Space' && !(e.target instanceof HTMLInputElement)) {
+      const interactive = e.target instanceof Element && e.target.closest('input, select, textarea, button, summary, [contenteditable="true"]');
+      if (e.code === 'Space' && !interactive) {
         e.preventDefault();
         this.setPaused(!this.paused);
       }

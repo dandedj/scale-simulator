@@ -19,6 +19,7 @@ import type { OptionDoc, OptionSection } from './optionDoc';
 import { describePoolOptions } from './pools/ui/controls';
 import { describeScalingOptions } from './scaling/ui/controls';
 import { describeStormOptions } from './ui/controls';
+import { describeTokioOptions } from './tokio/engine/config';
 
 const LINK_EXAMPLES: Array<{ label: string; query: string; note: string }> = [
   {
@@ -45,6 +46,12 @@ const LINK_EXAMPLES: Array<{ label: string; query: string; note: string }> = [
 
 function sections(): OptionSection[] {
   return [
+    {
+      id: 'tokio',
+      title: '⇌ Tokio Runtimes',
+      blurb: 'Global TCP accepts, independent per-thread runtimes, async wakeups, bounded dispatch, and blocking work. Link with <code>?m=tokio</code>.',
+      options: describeTokioOptions(),
+    },
     {
       id: 'storm',
       title: '⚡ Connection Storm',

@@ -2,7 +2,7 @@
  * The shell/experience seam.
  *
  * The app hosts independent simulators — connection storm, DNS distribution,
- * outbound responder pools, and autoscaling ramp-up — and switches
+ * outbound responder pools, autoscaling ramp-up, and Tokio runtimes — and switches
  * between them with the collapsed ☰ nav in the header.
  * Each is a self-contained `Experience` that builds its own stage + control DOM;
  * the single `Shell` (shell.ts) owns the one requestAnimationFrame loop, the
