@@ -41,7 +41,7 @@ function pinnedTile(): string {
 }
 
 function dotsRow(): string {
-  const cols = [SEMANTIC.success, SEMANTIC.success, SEMANTIC.error, SEMANTIC.success];
+  const cols = [SEMANTIC.success, SEMANTIC.success, SEMANTIC.error, alpha(SEMANTIC.success, 0.4)];
   return svg(cols.map((col, i) => `<circle cx="${4 + i * 5}" cy="${c}" r="2.2" fill="${col}"/>`).join(''));
 }
 
@@ -63,13 +63,6 @@ function truncatedTile(): string {
   return svg(
     `<rect x="3" y="4" width="${S - 6}" height="${S - 8}" rx="3" fill="${alpha(SEMANTIC.success, 0.2)}" stroke="${alpha(SEMANTIC.success, 0.85)}"/>` +
       `<text x="5" y="14" font-size="9" fill="${SEMANTIC.retry}">✂</text>`,
-  );
-}
-
-function pooledTile(): string {
-  return svg(
-    `<rect x="3" y="4" width="${S - 6}" height="${S - 8}" rx="3" fill="${alpha(SEMANTIC.success, 0.22)}" stroke="${SEMANTIC.success}" stroke-width="1"/>` +
-      `<rect x="5" y="5" width="${S - 10}" height="2.5" fill="${SEMANTIC.retry}"/>`,
   );
 }
 
@@ -108,15 +101,14 @@ const SECTIONS: Section[] = [
       { swatch: tile(alpha(SEMANTIC.shed, 0.22), SEMANTIC.shed), label: 'Draining', detail: 'Pulled from DNS but still serving existing/cached traffic for the drain window — a graceful removal.' },
       { swatch: tile(alpha(DOWN, 0.5), DOWN), label: 'Down', detail: 'Failed or hard-killed: capacity 0, a black hole for any cached traffic still aimed at it.' },
       { swatch: tileDot(alpha(SEMANTIC.success, 0.22), SEMANTIC.success), label: 'Advertised marker', detail: 'Green corner dot: this server is currently in the Route53 record set.' },
-      { swatch: tile(alpha(SEMANTIC.idle, 0.35), SEMANTIC.idle), label: 'Idle', detail: 'Healthy and able to serve, but no client is sending it anything — it is in no answer a client holds (or not advertised yet). Capacity the fleet pays for that nobody reaches.' },
-      { swatch: pooledTile(), label: 'Pool cap', detail: 'With a DNS load balancer, a tinted cap marks the pool a server belongs to — one tint per pool, matching the LB POOLS row in the control box.' },
+      { swatch: tile(alpha(SEMANTIC.idle, 0.35), SEMANTIC.idle), label: 'Idle', detail: 'Healthy and able to serve, but no client is sending it anything — it is in no answer a client holds and on no connection still kept alive (or not advertised yet). Capacity the fleet pays for that nobody reaches.' },
     ],
   },
   {
     title: 'Clients & flow',
     entries: [
       { swatch: tile(alpha(SEMANTIC.success, 0.2), SEMANTIC.success), label: 'Cohort tile', detail: 'Each tile is a population sharing one cached resolution. It shows the cohort id, its availability % (served ÷ offered, colored), its offered rate, and a TTL countdown (↻ Ns to its next re-resolve). Clients are NOT health-checked — availability is an outcome, not a status. Hover for full detail.' },
-      { swatch: dotsRow(), label: 'Connection pool dots', detail: 'Top-right of a cohort tile: one dot per cached IP — the servers that cohort is connected to — colored by each server’s health (green up, amber draining, red dead). Hover lists the full pool.' },
+      { swatch: dotsRow(), label: 'Connection pool dots', detail: 'Top-right of a cohort tile: one dot per pooled IP — the servers that cohort is connected to — colored by each server’s health (green up, amber draining, red dead). A dim dot is an IP no longer in the cohort’s DNS answer whose connections are still being kept alive. Hover lists the full pool.' },
       { swatch: ttlFlash(), label: 'TTL re-resolve flash', detail: 'A cyan ring pulses on a cohort each time its TTL expires and it re-resolves DNS — so you can see lookups rippling across the population.' },
       { swatch: tile(alpha(SEMANTIC.success, 0.2), SEMANTIC.error, 3), label: 'Stale ring + link', detail: 'Yellow ring: the cohort still caches a removed/dead IP and keeps aiming at it (wasted connects), even if RST re-picks keep it served. A red line runs from the cohort to that dead server’s tile — showing exactly which clients are stuck on it until they re-resolve (pinned cohorts never do).' },
       { swatch: pinnedTile(), label: 'Pinned cohort', detail: 'A 📌 marks a connection-/JVM-pinned cohort that ignores TTL — it can only fail over via an RST re-pick, never via DNS.' },
@@ -129,9 +121,9 @@ const SECTIONS: Section[] = [
     title: 'Route 53 & outcome',
     entries: [
       { swatch: tile(SEMANTIC.success, SURFACE.border), label: 'Record cell (advertised)', detail: 'In the control strip: one cell per server. Bright = advertised by the Lambda; dim green = healthy but not yet published (the up-to-one-Lambda-run lag); faint = not advertised.' },
-      { swatch: deliveryStrips(), label: 'Delivery row', detail: 'When answers are partial or shared, a second strip under the record set shows which records clients are actually handed. CACHE: the records of the answer the intermediary is replaying (a pink cap marks the head truncated clients keep); it rings when the cache goes back to the source. LB POOLS: each pool in its tint, bright while it is answering. CLIENTS: brighter the more client load holds that record.' },
+      { swatch: deliveryStrips(), label: 'Delivery row', detail: 'When answers are partial or shared, a second strip under the record set shows which records clients are actually handed. CACHE: the records of the answer the intermediary is replaying (a pink cap marks the head truncated clients keep); it rings when the cache goes back to the source. LB POOL: the addresses in the load balancer’s one pool, re-drawn each time it re-resolves. CLIENTS: brighter the more client load is riding on that record. Servers lit in neither row but still busy are being reached over kept-alive connections.' },
       { swatch: tile(DOWN, SEMANTIC.timeout, 2), label: 'Fail-open', detail: 'When no server is healthy, RTB Fabric’s publisher Lambda fails open — advertising ALL records rather than an empty set — and the box border turns red.' },
-      { swatch: tile(alpha(SEMANTIC.success, 0.85), SURFACE.border), label: 'Outcome bar', detail: 'Bottom bar: served (green) vs unavailable (red) share of offered, with the SLO marker. Availability = served ÷ offered.' },
+      { swatch: tile(alpha(SEMANTIC.success, 0.85), SURFACE.border), label: 'Outcome bar', detail: 'Bottom bar: served (green) vs unavailable (red) share of offered, with the SLO marker. Availability = served ÷ offered. The readout between the two numbers is EFFECTIVE vs DEPLOYED capacity: the capacity of the servers clients are actually sending to, out of everything the fleet is paying for — amber when part of the fleet is out of reach, red when what is reachable is less than what is offered.' },
     ],
   },
 ];

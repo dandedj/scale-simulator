@@ -4,7 +4,8 @@
  * Together they tell the distribution story: availability dips → offered passes
  * advertised capacity → servers boot in → the advertised set grows → caches
  * re-resolve → availability recovers (lagged by boot + DNS + TTL). SERVER IPs
- * adds the delivery story: how many of the healthy servers clients actually use.
+ * and CAPACITY add the delivery story: how many of the healthy servers clients
+ * actually use, and so how much of the deployed capacity is effective.
  */
 
 import { drawChart, type StripChartDef } from '../../render/stripChart';
@@ -32,10 +33,14 @@ const CHARTS: ChartDef[] = [
     ],
   },
   {
-    title: 'CAPACITY vs DEMAND req/s',
+    // Deployed is what the fleet pays for; effective is the part of it clients
+    // are actually sending to. Offered above effective is loss, however much
+    // is deployed.
+    title: 'CAPACITY /s',
     series: [
+      { label: 'effective', color: SEMANTIC.success, fill: true, value: (b) => b.reachableCapacity },
+      { label: 'deployed', color: SEMANTIC.inFlight, value: (b) => b.provisionedCapacity },
       { label: 'offered', color: SEMANTIC.timeout, value: (b) => b.offeredRate },
-      { label: 'advertised cap', color: SEMANTIC.success, fill: true, value: (b) => b.advertisedCapacity },
     ],
   },
   {

@@ -32,6 +32,7 @@ export function baseConfig(): DnsSimulationConfig {
       coreDnsCacheMs: 30_000,
       nonEdnsFraction: 0,
       truncatedAnswerSize: 20,
+      connectionKeepAliveMs: 0,
       rstReResolve: false,
     },
     dns: {
@@ -43,9 +44,8 @@ export function baseConfig(): DnsSimulationConfig {
     delivery: {
       mode: 'direct',
       answerSize: 0,
-      cacheMs: 60_000,
+      refreshMs: 60_000,
       passRemainingTtl: true,
-      steering: 'random',
       shuffleOrder: true,
     },
     health: {
@@ -95,7 +95,8 @@ function scenario(tune: (c: DnsSimulationConfig) => void): DnsSimulationConfig {
  * still ~60% — any loss is the answer's doing, not a capacity shortfall. More
  * cohorts, so a per-query draw has enough draws to average out; and no pinned
  * cohorts, which would sit on their first answer for the whole run and blur
- * which servers the current answer names.
+ * which servers the current answer names. Clients keep pooled connections for
+ * 90s, so their traffic trails the answers rather than jumping with them.
  */
 function deliveryScenario(tune: (c: DnsSimulationConfig) => void): DnsSimulationConfig {
   return scenario((c) => {
@@ -105,6 +106,7 @@ function deliveryScenario(tune: (c: DnsSimulationConfig) => void): DnsSimulation
     c.scaling.maxServers = 80;
     c.clients.cohorts = 24;
     c.clients.pinnedFraction = 0;
+    c.clients.connectionKeepAliveMs = 90_000;
     c.delivery.answerSize = 20;
     tune(c);
   });
@@ -184,26 +186,25 @@ export const DNS_PRESETS: DnsPreset[] = [
     id: 'subset',
     name: 'Subset answers (20 of 50)',
     description:
-      'Each answer carries 20 of the 50 IPs, and every client draws its own. No client sees the whole fleet, yet across the draws all 50 servers stay in use at ~60% utilization. The control for the three scenarios after it — same fleet, same answer size, different delivery.',
+      'Each answer carries 20 of the 50 IPs, and every client draws its own. No client sees the whole fleet, yet across the draws all 50 servers stay in use at ~60% utilization. The control for the three scenarios after it — same fleet, same answer size, same 90s client keep-alive, different delivery.',
     config: deliveryScenario(() => {}),
   },
   {
     id: 'intermediary-cache',
     name: 'Caching intermediary (60 s)',
     description:
-      'A DNS provider in front of the zone fetches one 20-of-50 answer and replays it to every client for 60s. All traffic lands on those 20 servers: they run past capacity while 30 sit idle — and fleet utilization still reads 60%, so autoscaling never fires. Then everyone jumps to the next 20. Compare with Subset answers.',
+      'A DNS provider in front of the zone fetches one 20-of-50 answer and replays it to every client for 60s, then hands everyone the next 20. Client pools keep connections alive for 90s, so traffic trails across the last couple of answers: about 35 servers carry it, some 16 of them overloaded and shedding, 15 idle. Availability mostly holds, but only because RST re-picks reach the older IPs. Turn Connection keep-alive off: 20 servers, 67%.',
     config: deliveryScenario((c) => {
       c.delivery.mode = 'cache';
     }),
   },
   {
-    id: 'lb-pools',
-    name: 'DNS load balancer pools',
+    id: 'lb-pool',
+    name: 'DNS load balancer pool',
     description:
-      'A DNS-only load balancer (Cloudflare-style, 30s TTL) groups the 50 servers into pools of 20 / 20 / 10 and answers each query with one pool. Random steering weights pools equally, so the 10-server pool runs about twice as hot — and no client can re-pick outside its pool. Set Pool steering to failover (the vendor default): pool 1 takes everything.',
+      'A DNS-only load balancer (Cloudflare-style, 30s TTL) has one pool, filled by resolving the zone hostname: 20 of the 50 IPs come back, and that pool is what every client is handed until it re-resolves 60s later. Clients drift onto each new pool while 90s of kept-alive connections trail behind — about 40 servers in use, 15 overloaded. Shorten Source refresh to 5s and the fleet fills in; lengthen it and the pool takes everything.',
     config: deliveryScenario((c) => {
-      c.delivery.mode = 'pools';
-      c.delivery.steering = 'random';
+      c.delivery.mode = 'lb';
       c.dns.ttlMs = 30_000;
     }),
   },
@@ -211,7 +212,7 @@ export const DNS_PRESETS: DnsPreset[] = [
     id: 'truncated',
     name: 'Truncated / non-EDNS clients',
     description:
-      'The intermediary holds all 50 records, but half the clients (✂) lack EDNS0 and TCP retry: 512 bytes of UDP fits about 20. The cached answer reaches everyone in the same order, so every truncated client keeps the same 20 — those servers run at capacity, three times the load of the rest. Turn on Shuffle record order and the skew dissolves.',
+      'The intermediary holds all 50 records, but half the clients (✂) lack EDNS0 and TCP retry: 512 bytes of UDP fits about 20. The cached answer reaches everyone in the same order, so every truncated client keeps the same 20 — those servers run at capacity, nearly twice the load of the rest (three times with keep-alive off), and a different 20 take over at each refresh. Turn on Shuffle record order and the skew dissolves.',
     config: deliveryScenario((c) => {
       c.delivery.mode = 'cache';
       c.delivery.answerSize = 0;

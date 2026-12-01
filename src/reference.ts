@@ -63,7 +63,7 @@ function sections(): OptionSection[] {
       id: 'dns',
       title: '⌖ DNS Distribution',
       blurb:
-        'Zone TTL, client re-resolution and pinning, answer delivery (subset answers, a caching intermediary, load-balancer pools, truncated clients), server capacity, and the RST-shedding fast loop. Link with <code>?m=dns</code>.',
+        'Zone TTL, client re-resolution and pinning, answer delivery (subset answers, a caching intermediary, a DNS-filled load-balancer pool, truncated clients), client connection keep-alive, server capacity, and the RST-shedding fast loop. Link with <code>?m=dns</code>.',
       options: describeDnsOptions(),
     },
     {

@@ -51,6 +51,14 @@ export interface DnsClientConfig {
   /** Records that fit in a truncated (512-byte UDP) answer. */
   truncatedAnswerSize: number;
   /**
+   * How long a client's pooled connections live before they are replaced (ms).
+   * A re-resolved answer only steers NEW connections, so a cohort keeps sending
+   * to the IPs of older answers until the connections it holds to them age out:
+   * its traffic follows the answers it held over this trailing window, not just
+   * the latest one. 0 = no pooling — traffic follows the latest answer at once.
+   */
+  connectionKeepAliveMs: number;
+  /**
    * When on, sustained shedding makes a cohort re-resolve DNS early, bypassing
    * its TTL (so it can pick up the fresh advertised set before expiry). Off by
    * default, so TTL governs recovery — the realistic, instructive case.
@@ -77,44 +85,41 @@ export interface DnsControlConfig {
  * cache  — an intermediary (a DNS provider or resolver tier in front of the
  *          zone) asks the source once, then replays that one answer to every
  *          client until its cache expires.
- * pools  — a DNS load balancer groups the servers into fixed pools and answers
- *          each query with the endpoints of one pool.
+ * lb     — a DNS load balancer with a single pool that it fills by resolving
+ *          the zone's hostname. Whatever that lookup returned is the pool, and
+ *          the pool is what every client is handed until the next lookup.
  */
-export type DnsDeliveryMode = 'direct' | 'cache' | 'pools';
-
-/**
- * How a DNS load balancer picks the pool for an answer: `failover` always
- * answers from the first pool that has a healthy endpoint (the rest stand by);
- * `random` picks a pool per query with equal weight per pool.
- */
-export type PoolSteering = 'failover' | 'random';
+export type DnsDeliveryMode = 'direct' | 'cache' | 'lb';
 
 export interface DnsDeliveryConfig {
   mode: DnsDeliveryMode;
   /**
-   * Records carried in one answer; 0 = the whole record set. In direct and
-   * cache modes it is a random subset drawn by the source per query. In pools
-   * mode it is the pool size (the fleet splits into pools of this many).
+   * Records carried in one answer from the source; 0 = the whole record set.
+   * Otherwise a random subset drawn per query the source answers — for an
+   * intermediary or a load balancer, per trip it makes to the source.
    */
   answerSize: number;
-  /** cache: how long the intermediary replays one answer before re-asking the source (ms). */
-  cacheMs: number;
+  /**
+   * cache / lb: how long the intermediary holds one answer before it asks the
+   * source again (ms) — a cache's hold time, or how often a load balancer
+   * re-resolves the hostname that fills its pool.
+   */
+  refreshMs: number;
   /**
    * cache: whether clients are handed the answer's REMAINING lifetime as their
    * TTL (a caching resolver) — so every client cache expires with the
    * intermediary's and the whole population moves to the next answer together.
    * Off: each answer carries the full zone TTL, so clients drift across on their
-   * own clocks and the old and new answers overlap.
+   * own clocks and the old and new answers overlap. A load balancer always
+   * hands out its own fixed TTL.
    */
   passRemainingTtl: boolean;
-  /** pools: how the load balancer picks the pool for an answer. */
-  steering: PoolSteering;
   /**
    * Whether the server answering the client returns the records in a fresh
    * random order on every response. Only truncated (non-EDNS) cohorts can tell:
    * they keep the head of the list. Off, the order is whatever that server
-   * holds — record-set order from the zone, the order the intermediary cached,
-   * or pool order — so every truncated cohort keeps the same head.
+   * holds — record-set order from the zone, or the order the intermediary or
+   * load balancer received — so every truncated cohort keeps the same head.
    */
   shuffleOrder: boolean;
 }
@@ -251,19 +256,6 @@ export interface DnsServerView {
   bootProgress: number;
   /** Seconds until a booting server is serving (0 otherwise). */
   secondsUntilHealthy: number;
-  /** The load-balancer pool this server belongs to (meaningful in pools mode). */
-  pool: number;
-}
-
-/** One load-balancer pool, as the control box draws it. */
-export interface DnsPoolView {
-  index: number;
-  /** Live servers assigned to the pool. */
-  size: number;
-  /** Members currently advertised as healthy endpoints. */
-  advertised: number;
-  /** True when queries are being answered from this pool right now. */
-  answering: boolean;
 }
 
 /** The delivery tier between the record set and the clients. */
@@ -271,20 +263,20 @@ export interface DnsDeliveryView {
   mode: DnsDeliveryMode;
   /**
    * True when delivery departs from "every client gets every record": a subset
-   * per answer, an intermediary, pools, or truncated cohorts.
+   * per answer, an intermediary, a load balancer, or truncated cohorts.
    */
   active: boolean;
-  /** Records per answer (0 = all). */
+  /** Records per answer from the source (0 = all). */
   answerSize: number;
-  /** cache: the answer being replayed right now, in the order it is held. */
-  cachedAnswer: number[];
-  cacheMs: number;
+  /**
+   * cache / lb: the answer being handed to every client right now — the cached
+   * records, or the load balancer's pool — in the order it is held.
+   */
+  heldAnswer: number[];
+  refreshMs: number;
   msUntilRefresh: number;
   /** Sim time of the intermediary's last trip to the source; negative = never. */
   lastRefreshAt: number;
-  /** pools: every pool, lowest index first. */
-  pools: DnsPoolView[];
-  steering: PoolSteering;
 }
 
 export interface DnsControlView {
@@ -308,13 +300,33 @@ export interface DnsControlView {
   inUseCount: number;
   /** Servers able to serve right now (healthy or draining). */
   servingCount: number;
+  /** Effective capacity: that of the servers taking traffic, req/s. */
+  reachableCapacity: number;
+  /** Deployed capacity: everything the fleet is paying for, req/s. */
+  deployedCapacity: number;
   delivery: DnsDeliveryView;
+}
+
+/** One IP a cohort's connections are on. */
+export interface DnsPooledIp {
+  id: number;
+  /** Share of the cohort's connections (and so its traffic) on this IP, 0..1. */
+  share: number;
+  /** False when the IP is only held over from an older answer. */
+  inAnswer: boolean;
 }
 
 export interface DnsClientView {
   id: number;
   offeredRate: number;
+  /** The answer DNS last gave this cohort. */
   cachedSet: number[];
+  /**
+   * What the cohort's connection pool actually spans: the answer's IPs plus
+   * those of older answers it still holds connections to. Equal to the answer,
+   * evenly shared, when connections are not kept alive.
+   */
+  pooled: DnsPooledIp[];
   /** Cached IPs that are currently down (dead) — the cohort is still aiming at them. */
   staleIds: number[];
   pinned: boolean;
@@ -380,6 +392,12 @@ export interface DnsMetricsBucket {
   inUseCount: number;
   /** Capacity the fleet is paying for (non-down servers), req/s — the cost axis. */
   provisionedCapacity: number;
+  /**
+   * Effective capacity, req/s: that of the servers clients are actually sending
+   * to. The gap to provisionedCapacity is capacity deployed but out of reach —
+   * not advertised yet, in no answer a client holds, or on no live connection.
+   */
+  reachableCapacity: number;
 }
 
 export interface DnsSimEventLog {

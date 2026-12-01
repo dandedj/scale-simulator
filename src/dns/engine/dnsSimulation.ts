@@ -22,9 +22,15 @@
  * Between the record set and the clients sits the delivery tier, which decides
  * how much of the record set one answer carries and who shares it: the zone
  * answering each query itself, an intermediary replaying one cached answer to
- * everybody, or a DNS load balancer answering with one pool. A partial answer
- * is harmless while every client draws its own; once clients share one, the
- * fleet's capacity is whatever that answer happens to name.
+ * everybody, or a DNS load balancer handing out the one pool it filled from a
+ * lookup of its own. A partial answer is harmless while every client draws its
+ * own; once clients share one, the capacity they reach is whatever it names.
+ *
+ * And an answer only steers NEW connections. A client's pool keeps the
+ * connections it already has, so its traffic follows the answers it held over
+ * the trailing keep-alive window rather than jumping to the latest one — which
+ * blurs a shared answer across the servers of the last few, and equally slows
+ * how fast any DNS change (failover aside) reaches traffic.
  */
 
 import { EventQueue, type ScheduledEvent } from '../../engine/eventQueue';
@@ -35,7 +41,7 @@ import type {
   DnsControlView,
   DnsDeliveryView,
   DnsFlowView,
-  DnsPoolView,
+  DnsPooledIp,
   DnsServerView,
   DnsSimulationConfig,
   ServerState,
@@ -86,6 +92,12 @@ class FabricServer {
   }
 }
 
+/** An answer a cohort resolved, and when it replaced the one before. */
+interface HeldAnswer {
+  since: number;
+  set: number[];
+}
+
 class ClientCohort {
   id = nextCohortId++;
   /** Share of total offered load. */
@@ -102,7 +114,14 @@ class ClientCohort {
    * the same cohorts in and out rather than re-rolling the population.
    */
   truncationRank: number;
+  /** The answer DNS last gave this cohort. */
   cachedSet: number[] = [];
+  /**
+   * The answers this cohort has held, oldest first, each with the time it took
+   * over; the last one is cachedSet. Only as far back as its connections can
+   * still reflect (the keep-alive window) is kept.
+   */
+  held: HeldAnswer[] = [];
   reResolveEvent: ScheduledEvent | null = null;
   /** Sim time of the last re-resolution (drives the lookup flash); negative = never. */
   lastResolvedAt = -1e9;
@@ -143,17 +162,11 @@ export class DnsSimulation {
   failOpen = false;
 
   // The delivery tier.
-  /** The answer the caching intermediary is replaying, in the order it holds it. */
-  private cachedAnswer: number[] = [];
-  private cacheExpiresAt = -Infinity;
+  /** The answer the intermediary (cache or load balancer) is handing out, in the order it holds it. */
+  private heldAnswer: number[] = [];
+  private heldUntil = -Infinity;
   /** Sim time of the intermediary's last trip to the source; negative = never. */
-  private lastCacheRefreshAt = -1e9;
-  /** Load-balancer pool by server id. Kept past a server's removal: its IP can outlive it in DNS. */
-  private poolOf = new Map<number, number>();
-  /** The pool size the fleet is currently partitioned for. */
-  private partitionedSize = Infinity;
-  /** The pool a failover-steered load balancer is answering from. */
-  private answeringPool = 0;
+  private lastRefreshAt = -1e9;
   /** Serving servers with traffic aimed at them (refreshed each rebalance). */
   private inUse = 0;
 
@@ -171,6 +184,7 @@ export class DnsSimulation {
     capacityShortfall: 0,
     staleUnavailable: 0,
     provisioned: 0,
+    reachable: 0,
   };
   /** Fleet demand ÷ serving capacity (for autoscale + banners). */
   private fleetUtil = 0;
@@ -195,18 +209,29 @@ export class DnsSimulation {
       s.healthCheckHealthy = true;
       this.servers.push(s);
     }
-    this.partitionPools();
-    // Clients already resolved and connected at t0.
+    // Clients already resolved and connected at t0. With connections kept
+    // alive, "already connected" means a pool that reflects the answers of the
+    // last keep-alive window — so the cohorts' lookups are replayed across that
+    // window first, and the run opens in steady state rather than with every
+    // pool sitting on a single answer.
+    this.now = -this.poolWarmUpMs();
     for (let i = 0; i < cfg.clients.cohorts; i++) this.cohorts.push(this.makeCohort());
     this.applyAdvertised(this.healthyCandidates(), false);
     for (const c of this.cohorts) {
-      c.cachedSet = this.answerFor(c);
+      this.adopt(c, this.answerFor(c));
       // Stagger first expiry across [0, effective TTL] so caches never expire in lockstep.
       const ttl = this.effectiveTtlMs(c);
       const offset = this.rng.next() * Math.min(ttl, cfg.dns.ttlMs);
       const wait = this.boundByUpstream(c, Math.max(100, offset));
       c.reResolveEvent = this.queue.schedule(this.now + wait, () => this.resolveCohort(c));
     }
+    // Only re-resolutions are queued so far: run the ones that fall before t0.
+    while (this.queue.peekTime() < 0) {
+      this.now = this.queue.peekTime();
+      let ev: ScheduledEvent | null;
+      while ((ev = this.queue.popDue(this.now)) !== null) ev.fire();
+    }
+    this.now = 0;
 
     this.scheduleTick();
     this.scheduleLambda();
@@ -264,13 +289,13 @@ export class DnsSimulation {
     this.rebalance();
   }
 
-  /** Live structural change: reconcile cohort and baseline server counts, and the pool split. */
+  /** Live structural change: reconcile cohort and baseline server counts. */
   applyStructure(): void {
     this.desiredCount = this.cfg.servers.count;
     // Cohorts.
     while (this.cohorts.length < this.cfg.clients.cohorts) {
       const c = this.makeCohort();
-      c.cachedSet = this.answerFor(c);
+      this.adopt(c, this.answerFor(c));
       const offset = this.rng.next() * this.effectiveTtlMs(c);
       const wait = this.boundByUpstream(c, Math.max(100, offset));
       c.reResolveEvent = this.queue.schedule(this.now + wait, () => this.resolveCohort(c));
@@ -292,8 +317,6 @@ export class DnsSimulation {
       this.removeServer(victim, true);
       live--;
     }
-    // A new pool size regroups the fleet; clients pick the new pools up as they re-resolve.
-    if (this.poolSize() !== this.partitionedSize) this.partitionPools();
     this.rebalance();
   }
 
@@ -321,9 +344,11 @@ export class DnsSimulation {
 
   /**
    * Recompute the rate field. Each cohort spreads its offered load over the IPs
-   * it cached; traffic to down IPs is a stale hit that re-picks (RST) onto the
-   * cohort's reachable cached servers; servers fill to capacity and shed the
-   * rest, which re-picks again — solved to a fixed point by water-filling.
+   * its connections are on (the answer it cached, weighted with older answers
+   * while connections are kept alive); traffic to down IPs is a stale hit that
+   * re-picks (RST) onto the cohort's reachable servers; servers fill to capacity
+   * and shed the rest, which re-picks again — solved to a fixed point by
+   * water-filling.
    */
   private rebalance(): void {
     const total = this.totalOffered();
@@ -338,24 +363,40 @@ export class DnsSimulation {
     const served = new Array(n).fill(0);
 
     const reachOf: number[][] = [];
+    /** Pool weight of each reachable server, parallel to reachOf (all 1 without pooling). */
+    const weightOf: number[][] = [];
     const demand: number[] = [];
     let staleHit = 0;
     let staleUnavail = 0;
+    const serving = (id: number) => {
+      const i = idx.get(id);
+      return i !== undefined && this.serves(this.servers[i]);
+    };
 
     for (const c of this.cohorts) {
       c.offeredRate = total * (c.weight / sumW);
       c.servedRate = 0;
       c.staleRate = 0;
       c.unavailRate = 0;
-      const cs = c.cachedSet;
+      const pool = this.pooled(c, serving);
       const reach: number[] = [];
-      for (const id of cs) {
-        const i = idx.get(id);
-        if (i !== undefined && this.serves(this.servers[i])) reach.push(i);
+      const weights: number[] = [];
+      let poolWeight = 0;
+      let reachWeight = 0;
+      for (let j = 0; j < pool.ids.length; j++) {
+        const w = pool.weights[j];
+        poolWeight += w;
+        const i = idx.get(pool.ids[j]);
+        if (i !== undefined && this.serves(this.servers[i])) {
+          reach.push(i);
+          weights.push(w);
+          reachWeight += w;
+        }
       }
       reachOf.push(reach);
-      if (cs.length > 0) {
-        const dead = (cs.length - reach.length) / cs.length;
+      weightOf.push(weights);
+      if (poolWeight > 0) {
+        const dead = (poolWeight - reachWeight) / poolWeight;
         const sh = c.offeredRate * dead;
         c.staleRate = sh;
         staleHit += sh;
@@ -367,28 +408,36 @@ export class DnsSimulation {
         continue;
       }
       demand.push(c.offeredRate);
-      // Natural even split (the dead portion re-picks evenly onto the reachable).
-      const share = c.offeredRate / reach.length;
-      for (const i of reach) natural[i] += share;
+      // Natural split by pool weight (the dead portion re-picks onto the reachable).
+      for (let j = 0; j < reach.length; j++) natural[reach[j]] += (c.offeredRate * weights[j]) / reachWeight;
     }
 
-    // Iterative water-fill: place demand onto reachable cached servers with
-    // headroom; overflow (RST) re-picks among the cohort's other cached servers.
+    // Iterative water-fill: place demand onto reachable pooled servers with
+    // headroom; overflow (RST) re-picks among the cohort's other pooled servers.
     // With RST shedding off the fast loop is disabled: a single pass places the
-    // even split, and whatever hit an over-capacity server is lost (no re-pick).
+    // natural split, and whatever hit an over-capacity server is lost (no re-pick).
     const iters = this.cfg.servers.rstShedding ? WATERFILL_ITERS : 1;
     for (let iter = 0; iter < iters; iter++) {
       const incoming = new Array(n).fill(0);
-      const plans: { k: number; active: number[]; share: number }[] = [];
+      const plans: { k: number; active: number[]; shares: number[] }[] = [];
       let any = false;
       for (let k = 0; k < this.cohorts.length; k++) {
         if (demand[k] <= EPS) continue;
-        const active = reachOf[k].filter((i) => remaining[i] > EPS);
-        if (active.length === 0) continue;
+        const reach = reachOf[k];
+        const active: number[] = [];
+        const activeWeights: number[] = [];
+        let activeWeight = 0;
+        for (let j = 0; j < reach.length; j++) {
+          if (remaining[reach[j]] <= EPS) continue;
+          active.push(reach[j]);
+          activeWeights.push(weightOf[k][j]);
+          activeWeight += weightOf[k][j];
+        }
+        if (active.length === 0 || activeWeight <= 0) continue;
         any = true;
-        const share = demand[k] / active.length;
-        for (const i of active) incoming[i] += share;
-        plans.push({ k, active, share });
+        const shares = activeWeights.map((w) => (demand[k] * w) / activeWeight);
+        for (let j = 0; j < active.length; j++) incoming[active[j]] += shares[j];
+        plans.push({ k, active, shares });
       }
       if (!any) break;
       const ratio = new Array(n).fill(0);
@@ -400,7 +449,7 @@ export class DnsSimulation {
       }
       for (const p of plans) {
         let got = 0;
-        for (const i of p.active) got += p.share * ratio[i];
+        for (let j = 0; j < p.active.length; j++) got += p.shares[j] * ratio[p.active[j]];
         demand[p.k] -= got;
         this.cohorts[p.k].servedRate += got;
       }
@@ -420,9 +469,10 @@ export class DnsSimulation {
     let totalServed = 0;
     let loadSum = 0;
     let loadMax = 0;
-    let serving = 0;
+    let servingCount = 0;
     let servingCap = 0;
     let inUse = 0;
+    let reachableCap = 0;
     for (let i = 0; i < n; i++) {
       const s = this.servers[i];
       s.assignedRate = natural[i];
@@ -433,18 +483,21 @@ export class DnsSimulation {
       shed += over;
       totalServed += served[i];
       if (this.serves(s)) {
-        serving++;
+        servingCount++;
         servingCap += cap[i];
         const load = cap[i] > 0 ? natural[i] / cap[i] : 0;
         loadSum += load;
         loadMax = Math.max(loadMax, load);
-        if (natural[i] > EPS) inUse++;
+        if (natural[i] > EPS) {
+          inUse++;
+          reachableCap += cap[i];
+        }
       }
     }
     this.inUse = inUse;
-    this.servingCount = serving;
+    this.servingCount = servingCount;
     this.fleetUtil = servingCap > EPS ? total / servingCap : (total > 0 ? Infinity : 0);
-    this.meanLoad = serving > 0 ? loadSum / serving : 0;
+    this.meanLoad = servingCount > 0 ? loadSum / servingCount : 0;
     this.maxLoad = loadMax;
 
     this.rates = {
@@ -455,6 +508,7 @@ export class DnsSimulation {
       capacityShortfall: capShort,
       staleUnavailable: staleUnavail,
       provisioned: this.provisionedCapacity(),
+      reachable: reachableCap,
     };
   }
 
@@ -534,7 +588,6 @@ export class DnsSimulation {
     this.failOpen = failOpen;
     const set = new Set(ids);
     for (const s of this.servers) s.inDnsRecordSet = set.has(s.id);
-    this.noteAnsweringPool();
   }
 
   // -- Resolution + TTL --------------------------------------------------------
@@ -563,27 +616,108 @@ export class DnsSimulation {
 
   /** A cohort re-resolves: take the answer delivery hands it, re-arm its TTL. */
   private resolveCohort(c: ClientCohort): void {
-    c.cachedSet = this.answerFor(c);
+    this.adopt(c, this.answerFor(c));
     c.lastResolvedAt = this.now;
-    this.metrics.countReResolve();
+    // Lookups replayed before t0 (the pool warm start) are not part of the run.
+    if (this.now >= 0) this.metrics.countReResolve();
     const jitter = 1 + (this.rng.next() * 2 - 1) * this.cfg.dns.ttlJitter;
     const wait = this.boundByUpstream(c, Math.max(100, this.effectiveTtlMs(c) * jitter));
     if (c.reResolveEvent) c.reResolveEvent.active = false;
     c.reResolveEvent = this.queue.schedule(this.now + wait, () => this.resolveCohort(c));
   }
 
+  // -- Client connection pools ---------------------------------------------------
+
+  /**
+   * How far before t0 to start replaying lookups so pools open in steady state:
+   * the keep-alive window itself, plus a lead-in long enough for every cohort
+   * to have moved off the answer the replay starts them all on (one source
+   * refresh for a shared answer, and one TTL). Nothing without keep-alive.
+   */
+  private poolWarmUpMs(): number {
+    const keep = this.cfg.clients.connectionKeepAliveMs;
+    if (keep <= 0) return 0;
+    const d = this.cfg.delivery;
+    const shared = d.mode === 'cache' || d.mode === 'lb';
+    return keep + (shared ? Math.max(1000, d.refreshMs) : 0) + this.cfg.dns.ttlMs * (1 + this.cfg.dns.ttlJitter);
+  }
+
+  /**
+   * A cohort takes a new answer. DNS now says this, but its connections only
+   * catch up as they are replaced, so the answer it displaces stays on record
+   * for as long as a connection opened under it could still be alive.
+   */
+  private adopt(c: ClientCohort, answer: number[]): void {
+    c.cachedSet = answer;
+    const keep = this.cfg.clients.connectionKeepAliveMs;
+    const last = c.held[c.held.length - 1];
+    if (keep <= 0 || !last) {
+      // No pooling, or the first answer: treat it as held all along.
+      c.held = [{ since: -Infinity, set: answer }];
+      return;
+    }
+    if (sameMembers(last.set, answer)) {
+      last.set = answer;
+    } else {
+      c.held.push({ since: this.now, set: answer });
+    }
+    // Drop answers that were replaced before the keep-alive window opened.
+    while (c.held.length > 1 && c.held[1].since <= this.now - keep) c.held.shift();
+  }
+
+  /**
+   * The IPs a cohort's connections are on, with their relative weights.
+   *
+   * Connections are replaced at an even rate — each lives for the keep-alive —
+   * and a replacement dials an IP from the answer the cohort holds at that
+   * moment. So the pool is the time-average of the answers held over the
+   * trailing keep-alive window: an IP that just left the answer still carries
+   * its full share and fades over the window, and a new IP fills in over the
+   * same span. With no keep-alive the pool is simply the latest answer.
+   *
+   * A connection to a server that has gone away is broken, and the client only
+   * redials IPs in its current answer — so a dead IP stays in the pool (as a
+   * stale target) only while DNS still hands it out.
+   */
+  private pooled(c: ClientCohort, serving: (id: number) => boolean): { ids: number[]; weights: number[] } {
+    const keep = this.cfg.clients.connectionKeepAliveMs;
+    if (keep <= 0 || c.held.length <= 1) {
+      return { ids: c.cachedSet, weights: new Array(c.cachedSet.length).fill(1) };
+    }
+    const windowStart = this.now - keep;
+    const weightById = new Map<number, number>();
+    for (let j = 0; j < c.held.length; j++) {
+      const answer = c.held[j];
+      if (answer.set.length === 0) continue;
+      const until = j + 1 < c.held.length ? c.held[j + 1].since : this.now;
+      const span = until - Math.max(answer.since, windowStart);
+      if (span <= 0) continue;
+      const each = span / answer.set.length;
+      for (const id of answer.set) weightById.set(id, (weightById.get(id) ?? 0) + each);
+    }
+    const current = new Set(c.cachedSet);
+    const ids: number[] = [];
+    const weights: number[] = [];
+    for (const [id, w] of weightById) {
+      if (!current.has(id) && !serving(id)) continue;
+      ids.push(id);
+      weights.push(w);
+    }
+    return { ids, weights };
+  }
+
   // -- Delivery: what one answer carries, and who shares it ---------------------
 
   /**
-   * The records a cohort ends up caching from one lookup. With delivery at its
+   * The records a cohort is handed by one lookup. With delivery at its
    * defaults that is the whole advertised record set — RTB Fabric's private
    * zone returns every healthy IP to every client. A subset, an intermediary,
-   * or pools change which records the answer carries; a non-EDNS cohort then
-   * keeps only the head of it.
+   * or a load balancer change which records the answer carries; a non-EDNS
+   * cohort then keeps only the head of it.
    */
   private answerFor(c: ClientCohort): number[] {
     const d = this.cfg.delivery;
-    const answer = d.mode === 'cache' ? this.upstreamAnswer() : d.mode === 'pools' ? this.poolAnswer() : this.sourceAnswer(false);
+    const answer = d.mode === 'cache' || d.mode === 'lb' ? this.upstreamAnswer() : this.sourceAnswer(false);
     if (!this.isNonEdns(c)) return answer.slice();
     const fit = Math.max(1, this.cfg.clients.truncatedAnswerSize);
     if (answer.length <= fit) return answer.slice();
@@ -613,17 +747,35 @@ export class DnsSimulation {
   }
 
   /**
-   * The intermediary's answer: whatever it last fetched, replayed unchanged
-   * until its cache expires. It only returns to the source when a client asks
-   * after expiry — so between trips every client is handed the same records.
+   * The intermediary's answer: whatever it last fetched, handed out unchanged
+   * until it is due to ask again. It only returns to the source when a client
+   * asks after that — so between trips every client is handed the same records.
+   *
+   * A caching intermediary replays the answer as it came. A load balancer
+   * treats it as its pool: it probes the addresses it resolved and hands out
+   * the ones that answer.
    */
   private upstreamAnswer(): number[] {
-    if (this.now >= this.cacheExpiresAt) {
-      this.cachedAnswer = this.sourceAnswer(true);
-      this.lastCacheRefreshAt = this.now;
-      this.cacheExpiresAt = this.now + Math.max(1000, this.cfg.delivery.cacheMs);
+    if (this.now >= this.heldUntil) {
+      const fetched = this.sourceAnswer(true);
+      this.heldAnswer = this.cfg.delivery.mode === 'lb' ? this.healthyEndpoints(fetched) : fetched;
+      this.lastRefreshAt = this.now;
+      this.heldUntil = this.now + Math.max(1000, this.cfg.delivery.refreshMs);
     }
-    return this.cachedAnswer;
+    return this.heldAnswer;
+  }
+
+  /**
+   * The load balancer's health monitor: of the addresses it resolved, the ones
+   * that are serving. If none are it falls back to the whole pool rather than
+   * answer with nothing.
+   */
+  private healthyEndpoints(pool: number[]): number[] {
+    const up = pool.filter((id) => {
+      const s = this.servers.find((x) => x.id === id);
+      return s !== undefined && this.serves(s);
+    });
+    return up.length > 0 ? up : pool;
   }
 
   /**
@@ -635,75 +787,8 @@ export class DnsSimulation {
   private boundByUpstream(c: ClientCohort, wait: number): number {
     const d = this.cfg.delivery;
     if (d.mode !== 'cache' || !d.passRemainingTtl || c.pinned) return wait;
-    const remaining = Math.max(0, this.cacheExpiresAt - this.now);
+    const remaining = Math.max(0, this.heldUntil - this.now);
     return Math.min(wait, remaining + this.deliveryRng.next() * UPSTREAM_LAG_MS);
-  }
-
-  /** The endpoints of the pool the load balancer steers this query to. */
-  private poolAnswer(): number[] {
-    const byPool = this.advertisedByPool();
-    const pools = [...byPool.keys()].sort((a, b) => a - b);
-    if (pools.length === 0) return [];
-    const pick =
-      this.cfg.delivery.steering === 'random' ? pools[Math.floor(this.deliveryRng.next() * pools.length)] : pools[0];
-    return byPool.get(pick) ?? [];
-  }
-
-  /** Advertised endpoints grouped by pool — a pool with none is out of rotation. */
-  private advertisedByPool(): Map<number, number[]> {
-    const out = new Map<number, number[]>();
-    for (const id of this.advertised) {
-      const p = this.poolOf.get(id) ?? 0;
-      const members = out.get(p);
-      if (members) members.push(id);
-      else out.set(p, [id]);
-    }
-    return out;
-  }
-
-  /** Endpoints per pool: the answer size, or a single pool holding the fleet. */
-  private poolSize(): number {
-    const n = this.cfg.delivery.answerSize;
-    return n > 0 ? n : Infinity;
-  }
-
-  /** Split the live fleet into pools of poolSize, in server order. */
-  private partitionPools(): void {
-    const size = this.poolSize();
-    let rank = 0;
-    for (const s of this.servers) {
-      if (s.state === 'down') continue;
-      this.poolOf.set(s.id, Number.isFinite(size) ? Math.floor(rank / size) : 0);
-      rank++;
-    }
-    this.partitionedSize = size;
-  }
-
-  /** A new server takes the first free slot: the lowest pool that is short a member. */
-  private joinPool(s: FabricServer): void {
-    const size = this.poolSize();
-    const members: number[] = [];
-    for (const other of this.servers) {
-      if (other === s || other.state === 'down') continue;
-      const p = this.poolOf.get(other.id) ?? 0;
-      members[p] = (members[p] ?? 0) + 1;
-    }
-    let p = 0;
-    while ((members[p] ?? 0) >= size) p++;
-    this.poolOf.set(s.id, p);
-  }
-
-  /** Log the moment a failover-steered load balancer starts answering from a different pool. */
-  private noteAnsweringPool(): void {
-    const d = this.cfg.delivery;
-    if (d.mode !== 'pools' || d.steering !== 'failover') return;
-    const pools = [...this.advertisedByPool().keys()];
-    if (pools.length === 0) return;
-    const first = Math.min(...pools);
-    if (first !== this.answeringPool) {
-      this.metrics.log(this.now, 'warn', `Load balancer failover: now answering from pool ${first + 1}`);
-    }
-    this.answeringPool = first;
   }
 
   /** k records drawn uniformly from src without replacement, in random order. */
@@ -729,7 +814,6 @@ export class DnsSimulation {
     s.healthCheckHealthy = false;
     s.isReplacement = isReplacement;
     this.servers.push(s);
-    this.joinPool(s);
     this.queue.schedule(this.now + s.bootMs, () => {
       if (s.state !== 'booting') return;
       s.state = 'healthy';
@@ -898,6 +982,7 @@ export class DnsSimulation {
       downCount: down,
       inUseCount: this.inUse,
       provisionedCapacity: this.provisionedCapacity(),
+      reachableCapacity: this.rates.reachable,
     };
   }
 
@@ -945,7 +1030,6 @@ export class DnsSimulation {
         healthCheckHealthy: s.healthCheckHealthy,
         bootProgress: s.state === 'booting' ? Math.max(0, Math.min(1, bootElapsed / s.bootMs)) : 0,
         secondsUntilHealthy: s.state === 'booting' ? Math.max(0, (s.bootMs - bootElapsed) / 1000) : 0,
-        pool: this.poolOf.get(s.id) ?? 0,
       };
     });
   }
@@ -969,53 +1053,34 @@ export class DnsSimulation {
       updateIntervalMs: this.cfg.dns.updateIntervalMs,
       inUseCount: this.inUse,
       servingCount: this.servingCount,
+      reachableCapacity: this.rates.reachable,
+      deployedCapacity: this.rates.provisioned,
       delivery: this.deliveryView(),
     };
   }
 
   private deliveryView(): DnsDeliveryView {
     const d = this.cfg.delivery;
-    const pools: DnsPoolView[] = [];
-    if (d.mode === 'pools') {
-      const advertised = this.advertisedByPool();
-      const first = advertised.size > 0 ? Math.min(...advertised.keys()) : -1;
-      const sizes = new Map<number, number>();
-      for (const s of this.servers) {
-        if (s.state === 'down') continue;
-        const p = this.poolOf.get(s.id) ?? 0;
-        sizes.set(p, (sizes.get(p) ?? 0) + 1);
-      }
-      const indexes = new Set([...sizes.keys(), ...advertised.keys()]);
-      for (const index of [...indexes].sort((a, b) => a - b)) {
-        const count = advertised.get(index)?.length ?? 0;
-        pools.push({
-          index,
-          size: sizes.get(index) ?? 0,
-          advertised: count,
-          answering: d.steering === 'random' ? count > 0 : index === first,
-        });
-      }
-    }
-    const caching = d.mode === 'cache';
+    const shared = d.mode === 'cache' || d.mode === 'lb';
     return {
       mode: d.mode,
-      active: d.mode === 'cache' || d.mode === 'pools' || d.answerSize > 0 || this.cfg.clients.nonEdnsFraction > 0,
+      active: shared || d.answerSize > 0 || this.cfg.clients.nonEdnsFraction > 0,
       answerSize: d.answerSize,
-      cachedAnswer: caching ? this.cachedAnswer.slice() : [],
-      cacheMs: d.cacheMs,
-      msUntilRefresh: caching ? Math.max(0, this.cacheExpiresAt - this.now) : 0,
-      lastRefreshAt: this.lastCacheRefreshAt,
-      pools,
-      steering: d.steering,
+      heldAnswer: shared ? this.heldAnswer.slice() : [],
+      refreshMs: d.refreshMs,
+      msUntilRefresh: shared ? Math.max(0, this.heldUntil - this.now) : 0,
+      lastRefreshAt: this.lastRefreshAt,
     };
   }
 
   clientViews(): DnsClientView[] {
     const down = new Set(this.servers.filter((s) => s.state === 'down').map((s) => s.id));
+    const up = new Set(this.servers.filter((s) => this.serves(s)).map((s) => s.id));
     return this.cohorts.map((c) => ({
       id: c.id,
       offeredRate: c.offeredRate,
       cachedSet: c.cachedSet.slice(),
+      pooled: this.pooledView(c, up),
       staleIds: c.cachedSet.filter((id) => down.has(id)),
       pinned: c.pinned,
       kind: c.kind,
@@ -1028,6 +1093,15 @@ export class DnsSimulation {
       staleRate: c.staleRate,
       unavailableRate: c.unavailRate,
     }));
+  }
+
+  /** A cohort's connection pool as shares, the answer's own IPs first. */
+  private pooledView(c: ClientCohort, up: Set<number>): DnsPooledIp[] {
+    const pool = this.pooled(c, (id) => up.has(id));
+    const total = pool.weights.reduce((a, w) => a + w, 0) || 1;
+    const current = new Set(c.cachedSet);
+    const out: DnsPooledIp[] = pool.ids.map((id, j) => ({ id, share: pool.weights[j] / total, inAnswer: current.has(id) }));
+    return out.sort((a, b) => Number(b.inAnswer) - Number(a.inAnswer));
   }
 
   flowView(): DnsFlowView {
@@ -1046,4 +1120,12 @@ export class DnsSimulation {
   bidderViews(): { id: number }[] {
     return Array.from({ length: this.cfg.bidders.count }, (_, i) => ({ id: i }));
   }
+}
+
+/** Whether two answers name the same IPs, whatever their order. */
+function sameMembers(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false;
+  const seen = new Set(a);
+  for (const id of b) if (!seen.has(id)) return false;
+  return true;
 }

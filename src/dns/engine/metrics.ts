@@ -27,6 +27,11 @@ export interface DnsRates {
   staleUnavailable: number;
   /** Provisioned capacity (req/s) — integrated to capacity-seconds for cost. */
   provisioned: number;
+  /**
+   * Effective capacity (req/s): that of the servers clients are actually
+   * sending to. Integrated so a run can report it against what was deployed.
+   */
+  reachable: number;
 }
 
 /** Gauges sampled when a bucket closes. */
@@ -44,6 +49,7 @@ export interface DnsGauges {
   downCount: number;
   inUseCount: number;
   provisionedCapacity: number;
+  reachableCapacity: number;
 }
 
 export class DnsMetricsCollector {
@@ -67,6 +73,8 @@ export class DnsMetricsCollector {
     provisionedSeconds: 0,
     /** Capacity-seconds actually used (served). */
     servedSeconds: 0,
+    /** Capacity-seconds clients could reach — the effective side of effective vs deployed. */
+    reachableSeconds: 0,
   };
   events: DnsSimEventLog[] = [];
   /** Lifetime count of logged events (events[] is capped; this never resets). */
@@ -103,6 +111,7 @@ export class DnsMetricsCollector {
     this.totals.lostImpressions += unavail;
     this.totals.provisionedSeconds += r.provisioned * s;
     this.totals.servedSeconds += r.served * s;
+    this.totals.reachableSeconds += r.reachable * s;
   }
 
   /** Close out buckets up to `now`, snapshotting gauges. */
@@ -122,6 +131,7 @@ export class DnsMetricsCollector {
       this.current.downCount = g.downCount;
       this.current.inUseCount = g.inUseCount;
       this.current.provisionedCapacity = g.provisionedCapacity;
+      this.current.reachableCapacity = g.reachableCapacity;
       this.buckets.push(this.current);
       if (this.buckets.length > MAX_BUCKETS) this.buckets.shift();
       this.current = this.newBucket(this.current.time + BUCKET_MS);
@@ -198,6 +208,7 @@ export class DnsMetricsCollector {
       downCount: 0,
       inUseCount: 0,
       provisionedCapacity: 0,
+      reachableCapacity: 0,
     };
   }
 }

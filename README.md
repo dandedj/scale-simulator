@@ -11,7 +11,8 @@ switched with the **☰** nav in the header:
   TTL, overloaded servers shedding with RSTs, and the lag between the fast (RST)
   and slow (health + DNS + boot) control loops — plus what happens to the
   spread when answers are partial or shared (a caching intermediary, a DNS load
-  balancer's pools, truncated clients). See
+  balancer's pool, truncated clients) and clients keep pooled connections to
+  the IPs of older answers. See
   [DNS load distribution](#dns-load-distribution) below.
 - **Outbound Pools** — connection cardinality from RTB Fabric workers and links
   to customer responder/Envoy systems: Hyper's on-demand HTTP/1 behavior, idle
@@ -505,28 +506,57 @@ between the zone and the clients:
   query itself, a fresh draw every time. *Cache*: an intermediary (a DNS
   provider or resolver tier in front of the zone) asks the source once and
   replays that one answer to every client until its cache expires, returning to
-  the source only then. *LB pools*: a DNS load balancer groups the servers into
-  pools of that size and answers each query with one pool, steered by failover
-  order or at random.
+  the source only then. *LB pool*: a DNS load balancer with a single pool that
+  it fills by resolving the zone's hostname — whatever that lookup returned is
+  the pool. It health-checks those addresses, hands the healthy ones to every
+  client with its own fixed TTL, and re-resolves on the **Source refresh**
+  interval.
 - **Non-EDNS clients** (Clients group, marked ✂) — cohorts with no EDNS0 and no
   TCP retry keep only the head of an answer too big for 512 bytes, so the
   *order* records arrive in decides which servers they reach.
 
-The rule that falls out: **a partial answer costs nothing while every client
-draws its own, and costs capacity the moment clients share one.** Per-client
-draws of 20 from 50 still use all 50 servers. One cached draw of 20 puts the
-whole population on 20 servers — they run past capacity while 30 sit idle, on a
-fleet that is 60% utilized on paper (so utilization-based autoscaling never
-fires) — and when the cache expires everyone jumps to the next 20. A load
-balancer pool is the same shape with fixed membership: failover steering uses
-one pool's capacity at a time, and random steering weights pools equally, so a
-smaller pool runs hotter. The fast RST loop cannot help with any of it: a client
-can only re-pick among the IPs it was handed.
+The rule that falls out of the answers alone: **a partial answer costs nothing
+while every client draws its own, and costs capacity the moment clients share
+one.** Per-client draws of 20 from 50 still use all 50 servers. One cached draw
+of 20 names the same 20 servers to the whole population, and when the cache
+expires it names a different 20. A load balancer's DNS-filled pool is the same
+shape, differing in how clients move across (on their own TTL clocks rather than
+in step with the cache) and in dropping dead endpoints itself. Re-resolve it
+faster than clients do and each client lands on a different pool, which fills
+the fleet back in.
+
+### Client connection pools
+
+An answer only steers *new* connections. **Connection keep-alive** (Clients
+group) is how long a client's pooled connections live before they are replaced;
+each replacement dials an IP from the answer held at that moment. So a client's
+traffic follows the answers it held over the trailing keep-alive window, not
+just the latest one: an IP that leaves the answer keeps its share and fades out
+over the window, and a new IP fills in over the same span. A connection to a
+dead server breaks at once, and the client only redials IPs its current answer
+names.
+
+This is what decides how hard a shared partial answer bites. With no keep-alive
+the cached 20-of-50 answer puts everything on 20 servers — 12k of capacity for
+18k of offered load, about 67% availability on a fleet that is 60% utilized on
+paper (so utilization-based autoscaling never fires). With the scenarios' 90s
+keep-alive against a 60s cache, pools trail across the last couple of answers:
+about 35 servers carry the traffic and availability mostly holds — but only
+because the RST loop keeps moving the excess off some 16 servers that run well
+past capacity, while 15 sit idle (and when two successive answers overlap
+heavily there is briefly not enough reachable capacity, so it dips). Stretch the keep-alive to 5 minutes and nearly the
+whole fleet is in use. The same lag applies to every other DNS-driven change:
+new capacity takes a keep-alive to fill, on top of boot, publish, and TTL.
+
+It is off (0) in the scenarios above and 90s in the delivery scenarios; a run
+started with it opens with pools already blended, as if it had been going for a
+while.
 
 When delivery is in play the control box grows a second strip under the record
 set showing which records clients are actually handed, servers no client is
-aiming at are drawn as **idle**, and the **SERVER IPs** chart plots how many
-servers are in use against how many are healthy.
+connected to are drawn as **idle**, a cohort's pool dots go dim for IPs held
+over from an older answer, and the **SERVER IPs** chart plots how many servers
+are in use against how many are healthy.
 
 ### Primary metric
 
@@ -536,6 +566,17 @@ performance are good. Run totals also report **lost-impression-seconds**
 (the area of the dip, the cleanest scenario comparator) and a **cost axis**
 (served vs provisioned capacity-seconds), so the availability-vs-cost trade is
 legible.
+
+**Effective vs deployed capacity** sits beside it. Deployed is every server the
+fleet is paying for; effective is the capacity of the servers clients are
+actually sending to — deployed minus whatever is not advertised yet, in no
+answer a client holds, or on no live connection. It is shown three ways: the
+**CAPACITY** chart (effective filled, deployed and offered as lines), the
+readout in the outcome bar (`EFFECTIVE CAPACITY 12.0k/s of 30.0k/s DEPLOYED
+(40%)`), and an **effective ÷ deployed cap** run total for comparing scenarios.
+Offered load above effective capacity is lost however much is deployed; below
+it, the fleet carries the load only as well as the RST loop can even out a
+lopsided spread.
 
 ### Scenarios
 
@@ -557,28 +598,34 @@ Each shares one offered-load shape so the difference is isolated; drive an event
   for the full 5 minutes.
 
 The four delivery scenarios share a 50-server fleet with the same total capacity
-as the baseline's 20 (so "20 of 50" is literal and utilization is still ~60%),
-and need no event — the answer decides the spread from the first second:
+as the baseline's 20 (so "20 of 50" is literal and utilization is still ~60%) and
+a 90s client keep-alive, and need no event — the answer decides the spread from
+the first second:
 
 - **Subset answers (20 of 50)** — every client draws its own 20; all 50 servers
   stay in use. The control for the other three.
-- **Caching intermediary (60 s)** — one 20-of-50 answer replayed to everyone:
-  20 servers overloaded, 30 idle, the hot set re-drawn every 60s. Run it beside
-  Subset answers in comparison mode.
-- **DNS load balancer pools** — pools of 20 / 20 / 10 with random steering: the
-  10-server pool draws a third of the traffic. Switch steering to failover and
-  pool 1 takes everything.
+- **Caching intermediary (60 s)** — one 20-of-50 answer replayed to everyone,
+  re-drawn every 60s: about 35 servers in use, 16 overloaded and shedding, 15
+  idle. Turn keep-alive off for the answers' own effect (20 servers, 67%), or
+  run it beside Subset answers in comparison mode.
+- **DNS load balancer pool** — one pool filled from the balancer's own lookup of
+  the hostname (20 of 50), handed to every client on a 30s TTL and re-resolved
+  every 60s: about 40 servers in use, 15 overloaded. A 5s source refresh fills
+  the fleet in; a 5-minute one leaves the pool's 20 carrying everything.
 - **Truncated / non-EDNS clients** — half the clients keep only the first 20
   records of a cached answer that reaches everyone in the same order; those 20
-  servers carry three times the load of the rest until shuffling is turned on.
+  servers run at capacity, nearly twice the load of the rest (three times with
+  keep-alive off), until shuffling is turned on.
 
 `npm test` covers the DNS engine too (`src/dns/engine/dnsSimulation.test.ts`):
 the timescale-separation invariant (a dead server's scar is bounded by TTL, not
 fixed by the fast loop), playback-speed determinism (identical availability at
-any step granularity), the delivery rule (per-client subsets use the whole
-fleet, a shared cached subset pins everyone to it, pools steer and fail over,
-a fixed record order aims truncated clients at the same servers), and that each
-scenario still demonstrates its lesson.
+any step granularity, with and without connection pools), the delivery rule
+(per-client subsets use the whole fleet, a shared cached subset or a
+load-balancer pool pins everyone to it, a fixed record order aims truncated
+clients at the same servers), the connection-pool rule (an IP that leaves the
+answer fades out over the keep-alive, a dead one is dropped at once, new
+capacity fills in late), and that each scenario still demonstrates its lesson.
 
 ### Grounding (DNS specifics)
 
@@ -599,14 +646,24 @@ scenario still demonstrates its lesson.
   (RFC 1035 §6.1.3 — cached TTLs "count down"), which is what synchronizes every
   client behind it. An authoritative-side intermediary may hand out a full TTL
   instead, hence the **Clients get remaining TTL** toggle.
-- DNS load balancer pools follow Cloudflare's DNS-only load balancing: answers
-  carry the addresses of every healthy endpoint in the selected pool (equal
-  weights), with a 30s TTL; steering defaults to failover in pool order, and
-  random steering splits traffic equally between pools; plans below Enterprise
-  cap endpoints at 20
+- The DNS load balancer follows Cloudflare's DNS-only load balancing with a
+  hostname endpoint: Cloudflare resolves the hostname and returns `A`/`AAAA`
+  records to the client rather than a CNAME, answers carry a 30s TTL, and an
+  unhealthy endpoint is left out of the response. Its health monitors re-resolve
+  the hostname on every check (60s by default), and a resolved address may be
+  reused for up to 5s when answering — the two ends of the **Source refresh**
+  knob. Which of a hostname's many A records end up in the pool is not
+  documented; the model takes what one lookup returns
   ([reference architecture](https://developers.cloudflare.com/reference-architecture/architectures/load-balancing/),
-  [steering](https://developers.cloudflare.com/load-balancing/understand-basics/traffic-steering/steering-policies/standard-options/),
-  [limits](https://developers.cloudflare.com/load-balancing/reference/limitations/)).
+  [hostname endpoints](https://developers.cloudflare.com/load-balancing/additional-options/cname-flattening/),
+  [FAQ](https://developers.cloudflare.com/load-balancing/troubleshooting/load-balancing-faq/)).
+- Client connection pools: HTTP clients pool keep-alive connections per host
+  and consult DNS only when they dial a new one, so a changed answer reaches
+  traffic at the pace connections are replaced (hyper's pool is keyed by
+  authority with a 90s idle timeout — see
+  [Outbound responder pools](#outbound-responder-pools)). The model's even
+  turnover is a simplification of that; real pools turn over faster under
+  shedding and surges, which the model does not credit.
 - Truncation: without EDNS0 a UDP response is limited to 512 bytes (RFC 1035
   §4.2.1) — about 20–29 A records — and the client is expected to retry over
   TCP. Not all do: musl libc used the partial answer until 1.2.4, and

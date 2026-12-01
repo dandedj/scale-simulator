@@ -15,8 +15,8 @@ function deliveryChip(c: DnsSimulationConfig): string {
   const d = c.delivery;
   const size = d.answerSize > 0 ? `${d.answerSize} IPs` : 'all IPs';
   const truncated = c.clients.nonEdnsFraction > 0 ? ` · ${Math.round(c.clients.nonEdnsFraction * 100)}% non-EDNS (${c.clients.truncatedAnswerSize})` : '';
-  if (d.mode === 'cache') return `cache ${secs(d.cacheMs)} · ${size}${truncated}`;
-  if (d.mode === 'pools') return `LB pools of ${size} · ${d.steering}${truncated}`;
+  if (d.mode === 'cache') return `cache ${secs(d.refreshMs)} · ${size}${truncated}`;
+  if (d.mode === 'lb') return `LB pool · ${size} · re-resolve ${secs(d.refreshMs)}${truncated}`;
   return `zone answers · ${size}${truncated}`;
 }
 
@@ -38,13 +38,14 @@ const STAGES: Stage[] = [
     n: '2',
     title: 'Delivery — who answers, and with how many records',
     value: deliveryChip,
-    how: 'By default RTB Fabric’s private hosted zone answers every query itself with ALL advertised healthy IPs. The delivery settings model the alternatives. A SUBSET answer carries only some of the records (e.g. 20 of 50), drawn at random per query. A caching INTERMEDIARY — a DNS provider or resolver tier in front of the zone — asks the source once and replays that one answer to every client until its cache expires. A DNS LOAD BALANCER groups the servers into pools and answers with one pool, steered by failover order or at random. And NON-EDNS clients (✂) keep only the head of any answer too big for 512 bytes. A partial answer is harmless while each client draws its own; once clients share one, the capacity they can reach is whatever that answer names.',
+    how: 'By default RTB Fabric’s private hosted zone answers every query itself with ALL advertised healthy IPs. The delivery settings model the alternatives. A SUBSET answer carries only some of the records (e.g. 20 of 50), drawn at random per query. A caching INTERMEDIARY — a DNS provider or resolver tier in front of the zone — asks the source once and replays that one answer to every client until its cache expires. A DNS LOAD BALANCER has one pool, which it fills by resolving the zone’s hostname itself: whatever that lookup returned is the pool, it health-checks those addresses, and it hands the healthy ones to every client until it re-resolves. And NON-EDNS clients (✂) keep only the head of any answer too big for 512 bytes. A partial answer is harmless while each client draws its own; once clients share one, the capacity they can reach is whatever that answer names.',
   },
   {
     n: '3',
     title: 'Client sends to a cached IP — the FAST loop',
-    value: (c) => (c.servers.rstShedding ? 'RST re-pick: on' : 'RST re-pick: off'),
-    how: 'Traffic spreads across the cohort’s cached IPs. If a server is overloaded it sheds with an RST and the client immediately reconnects to ANOTHER IP in its cached set (sub-second). A request to a removed/dead IP is refused and also re-picks. This smooths hot spots — but only within the capacity that is both advertised and cached right now.',
+    value: (c) =>
+      `${c.servers.rstShedding ? 'RST re-pick: on' : 'RST re-pick: off'} · keep-alive ${c.clients.connectionKeepAliveMs > 0 ? secs(c.clients.connectionKeepAliveMs) : 'off'}`,
+    how: 'Traffic spreads across the IPs the cohort’s connections are on. With no keep-alive that is its cached answer. With one, an answer only steers NEW connections: the pool trails behind, holding the IPs of the answers from the last keep-alive window — old IPs fade out and new ones fill in over that span. If a server is overloaded it sheds with an RST and the client immediately retries on ANOTHER IP in its pool (sub-second). A request to a removed/dead IP is refused and also re-picks. This smooths hot spots — but only within the capacity the client is connected to right now.',
   },
   {
     n: '4',
@@ -91,10 +92,12 @@ const ASSUMPTIONS: string[] = [
   'By default RTB Fabric returns ALL advertised healthy IPs to every client — no multivalue subset, weighting, or latency/geo routing. The delivery settings are the what-ifs layered on top.',
   'A subset answer is a uniform random draw of the configured size, made by the source for each query it answers (Route 53 multivalue answers behave this way with 8).',
   'A caching intermediary holds ONE answer for the whole client population and refreshes lazily, on the first query after expiry. An intermediary with many independent caches (per POP, per resolver) behaves more like per-client draws, in proportion to how many there are.',
-  'Load-balancer pools are fixed groups in server order; a new server fills the first open slot. The balancer’s health monitor is the same slow health loop as the publisher Lambda, a pool leaves rotation only when it has no advertised endpoint, and random steering weights pools equally whatever their size.',
+  'A DNS load balancer has ONE pool, and the pool is whatever its own lookup of the zone’s hostname returned. It probes those addresses when it resolves and hands out the ones that answer (all of them if none do); a member that dies in between stays in the pool until the next lookup. Clients get the balancer’s own fixed TTL, not a remaining one.',
+  'Client connection pools turn over at an even rate: each connection lives for the keep-alive, and its replacement dials an IP from the answer held at that moment. So a pool is the time-average of the answers held over the trailing keep-alive window. Shedding and surges do not change a pool’s make-up, a connection to a dead server is gone at once, and a client only redials IPs in its current answer. Scenarios that use keep-alive open with pools already blended.',
   'Non-EDNS cohorts use the partial answer: they keep the head of a reply too big for 512 bytes. A client that is sent an empty truncated reply and cannot retry over TCP fails to resolve at all — out of scope.',
   'Clients re-resolve on cache expiry; an RST re-picks within the cached set, and fresh IPs enter only on expiry (or the opt-in early re-resolve).',
   'Availability = served ÷ offered, counted after the within-cache fast loop. RSTs and re-resolves are internal, not offered/served events.',
+  'Effective capacity is the capacity of the servers clients are actually sending to; deployed capacity is every server the fleet is paying for (booting ones included). Effective is an upper bound on what the fleet can carry as distributed — the RST loop is what gets it there, and with shedding off a lopsided spread loses traffic well before it.',
   'Server capacity is a fixed work-rate with a warm-up ramp; the fleet is pre-warmed at t0 (cold start excluded). Bidders are represented but do not influence the model.',
   'Negative DNS caching and per-resolver geography are out of scope.',
 ];

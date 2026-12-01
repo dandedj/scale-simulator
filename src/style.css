@@ -1277,6 +1277,11 @@ input[type='range']::-moz-range-thumb {
   gap: 6px;
 }
 
+/* A summary tile that takes the whole row. */
+.total-wide {
+  grid-column: 1 / -1;
+}
+
 .total {
   background: var(--panel-raised);
   border: 1px solid var(--border);

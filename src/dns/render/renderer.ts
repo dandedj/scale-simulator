@@ -7,7 +7,9 @@
  * connection-pool state, and a stale ring when a cohort still caches a dead
  * IP), the server grid (lifecycle state + per-server availability + load, with
  * servers no client is aiming at ghosted out), the animated traffic flow, and a
- * bottom outcome bar.
+ * bottom outcome bar. A cohort's pool is what its connections are on, which
+ * with keep-alive is more than its latest answer: IPs held over from older
+ * answers are drawn dimmer.
  *
  * Motion keeps the board from reading as static: the traffic pipe flows, cohort
  * tiles flash on each DNS re-resolution, overloaded servers pulse, and the
@@ -28,8 +30,6 @@ const DRAIN_COLOR = SEMANTIC.shed;
 const HANDED_COLOR = SEMANTIC.inFlight;
 /** Truncated (non-EDNS) cohorts, and the head of the answer they keep. */
 const TRUNCATED_COLOR = SEMANTIC.retry;
-/** One tint per load-balancer pool, cycled. */
-const POOL_COLORS = [SEMANTIC.inFlight, SEMANTIC.retry, SEMANTIC.shed, SEMANTIC.tlsPulse, SEMANTIC.success];
 /** Width reserved left of the record strips for their row labels. */
 const STRIP_LABEL_W = 62;
 /** Re-resolution flash duration (sim ms) — long enough to see at high speed-up. */
@@ -65,7 +65,7 @@ export class DnsRenderer {
   /** Tracks the advertised set to flash the box when the Lambda republishes. */
   private prevAdvKey = '';
   private lambdaFlashAt = -1e9;
-  /** Share of offered load whose cohort caches each server (delivery row, zone mode). */
+  /** Offered load riding on connections to each server (delivery row, zone mode). */
   private coverage = new Map<number, number>();
 
   constructor(canvas: HTMLCanvasElement) {
@@ -140,14 +140,14 @@ export class DnsRenderer {
     this.coverage.clear();
     if (control.delivery.active) {
       for (const c of cohortViews) {
-        for (const id of c.cachedSet) this.coverage.set(id, (this.coverage.get(id) ?? 0) + c.offeredRate);
+        for (const ip of c.pooled) this.coverage.set(ip.id, (this.coverage.get(ip.id) ?? 0) + c.offeredRate * ip.share);
       }
     }
 
     this.drawFlow(sim, clientsRect, serversRect);
     this.drawStaleLinks(cohortViews, serverViews, now);
     this.drawClients(sim, clientsRect, cohortViews, now);
-    this.drawServers(serverViews, serverRects, now, control.delivery);
+    this.drawServers(serverViews, serverRects, now);
     this.drawBidders(sim, biddersX, mainTop, biddersW, mainH, serversX + serversW);
     this.drawDnsBox(sim, control, serverViews, clientsX, topY, w - clientsX - w * 0.02, dnsH);
     this.drawOutcomeBar(sim, clientsX, h - outcomeH - 6, w - clientsX - w * 0.02, outcomeH - 6);
@@ -250,7 +250,8 @@ export class DnsRenderer {
 
     if (d.active && rowH >= 2) {
       const rowY = stripTop + rowH + rowGap;
-      const refreshed = d.mode === 'cache' ? clamp01(1 - (now - d.lastRefreshAt) / LAMBDA_FLASH_MS) : 0;
+      const shared = d.mode === 'cache' || d.mode === 'lb';
+      const refreshed = shared ? clamp01(1 - (now - d.lastRefreshAt) / LAMBDA_FLASH_MS) : 0;
       this.drawDeliveryRow(sim, d, servers, stripX, rowY, cw, cellGap, rowH);
       if (rowH >= 8) {
         ctx.font = '600 9px "IBM Plex Mono", monospace';
@@ -258,7 +259,7 @@ export class DnsRenderer {
         ctx.fillStyle = SURFACE.textDim;
         ctx.fillText('ZONE', x + 12, stripTop + rowH / 2);
         ctx.fillStyle = refreshed > 0 ? withAlpha(HANDED_COLOR, 0.6 + 0.4 * refreshed) : SURFACE.textDim;
-        ctx.fillText(d.mode === 'cache' ? 'CACHE' : d.mode === 'pools' ? 'LB POOLS' : 'CLIENTS', x + 12, rowY + rowH / 2);
+        ctx.fillText(d.mode === 'cache' ? 'CACHE' : d.mode === 'lb' ? 'LB POOL' : 'CLIENTS', x + 12, rowY + rowH / 2);
         ctx.textBaseline = 'alphabetic';
       }
       // A fresh answer from the source: ring the row it just replaced.
@@ -292,9 +293,9 @@ export class DnsRenderer {
 
   /**
    * The delivery row: under each record cell, whether clients are being handed
-   * that record. A cache lights the records of the answer it is replaying; a
-   * load balancer tints each pool and lights the ones answering; a zone that
-   * answers per query shows how much of the client load holds each record.
+   * that record. A cache lights the records of the answer it is replaying, a
+   * load balancer the addresses in its pool; a zone that answers per query
+   * shows how much of the client load is riding on each record.
    */
   private drawDeliveryRow(
     sim: DnsSimulation,
@@ -310,13 +311,13 @@ export class DnsRenderer {
     const faint = withAlpha(SURFACE.textFaint, 0.3);
     const cellX = (i: number) => stripX + i * (cw + cellGap);
 
-    if (d.mode === 'cache') {
-      const held = new Set(d.cachedAnswer);
+    if (d.mode === 'cache' || d.mode === 'lb') {
+      const held = new Set(d.heldAnswer);
       // With a fixed order, truncated clients all keep the same head of the answer.
       const fit = sim.cfg.clients.truncatedAnswerSize;
       const sharedHead =
-        !sim.cfg.delivery.shuffleOrder && sim.cfg.clients.nonEdnsFraction > 0 && d.cachedAnswer.length > fit
-          ? new Set(d.cachedAnswer.slice(0, fit))
+        !sim.cfg.delivery.shuffleOrder && sim.cfg.clients.nonEdnsFraction > 0 && d.heldAnswer.length > fit
+          ? new Set(d.heldAnswer.slice(0, fit))
           : null;
       servers.forEach((s, i) => {
         ctx.fillStyle = held.has(s.id) ? withAlpha(HANDED_COLOR, 0.9) : faint;
@@ -325,16 +326,6 @@ export class DnsRenderer {
           ctx.fillStyle = TRUNCATED_COLOR;
           ctx.fillRect(cellX(i), rowY, cw, Math.min(rowH, Math.max(2, rowH * 0.35)));
         }
-      });
-      return;
-    }
-
-    if (d.mode === 'pools') {
-      const answering = new Set(d.pools.filter((p) => p.answering).map((p) => p.index));
-      servers.forEach((s, i) => {
-        if (s.state === 'down') ctx.fillStyle = faint;
-        else ctx.fillStyle = withAlpha(poolColor(s.pool), s.inDnsRecordSet && answering.has(s.pool) ? 0.9 : 0.22);
-        ctx.fillRect(cellX(i), rowY, cw, rowH);
       });
       return;
     }
@@ -467,20 +458,25 @@ export class DnsRenderer {
     }
   }
 
-  /** A compact right-aligned row of pool dots: cached IPs colored by server health. */
+  /**
+   * A compact right-aligned row of pool dots: the IPs this cohort's connections
+   * are on, colored by server health — dimmer for the ones held over from an
+   * older answer.
+   */
   private drawPoolStrip(c: DnsClientView, sim: DnsSimulation, rightX: number, y: number, maxW: number): void {
     const ctx = this.ctx;
     const stateById = this.serverStateById(sim);
-    const n = c.cachedSet.length;
+    const n = c.pooled.length;
     if (n === 0) return;
     const r = 1.7;
     const gap = Math.max(1.5, Math.min(4, maxW / n));
     const shown = Math.min(n, Math.floor(maxW / gap));
     for (let i = 0; i < shown; i++) {
-      const id = c.cachedSet[i];
-      const st = stateById.get(id);
+      const ip = c.pooled[i];
+      const st = stateById.get(ip.id);
       const dead = st === undefined || st === 'down';
-      ctx.fillStyle = dead ? SEMANTIC.error : st === 'healthy' ? SEMANTIC.success : DRAIN_COLOR;
+      const tone = dead ? SEMANTIC.error : st === 'healthy' ? SEMANTIC.success : DRAIN_COLOR;
+      ctx.fillStyle = ip.inAnswer ? tone : withAlpha(tone, 0.4);
       ctx.beginPath();
       ctx.arc(rightX - i * gap, y, r, 0, Math.PI * 2);
       ctx.fill();
@@ -514,20 +510,19 @@ export class DnsRenderer {
 
   // -- Servers ----------------------------------------------------------------
 
-  private drawServers(servers: DnsServerView[], rects: Rect[], now: number, delivery: DnsDeliveryView): void {
+  private drawServers(servers: DnsServerView[], rects: Rect[], now: number): void {
     const ctx = this.ctx;
     ctx.font = '600 12px "Big Shoulders", "Arial Narrow", sans-serif';
     ctx.fillStyle = SURFACE.textFaint;
     ctx.textAlign = 'left';
     if (rects[0]) ctx.fillText('RTB FABRIC SERVERS', rects[0].x, rects[0].y - 6);
-    const pooled = delivery.mode === 'pools';
     servers.forEach((s, i) => {
       const r = rects[i];
-      if (r) this.drawServerTile(s, r, now, pooled);
+      if (r) this.drawServerTile(s, r, now);
     });
   }
 
-  private drawServerTile(s: DnsServerView, rect: Rect, now: number, pooled: boolean): void {
+  private drawServerTile(s: DnsServerView, rect: Rect, now: number): void {
     const ctx = this.ctx;
     const gap = Math.min(5, rect.w * 0.08);
     const x = rect.x + gap / 2;
@@ -555,16 +550,10 @@ export class DnsRenderer {
     ctx.fill();
     ctx.stroke();
 
-    // Load-balancer pool: a tinted cap, so a pool reads as a block of tiles.
-    if (pooled && s.state !== 'down') {
-      ctx.fillStyle = withAlpha(poolColor(s.pool), 0.9);
-      ctx.fillRect(x + 2, y + 1, w - 4, 2.5);
-    }
-
     if (s.inDnsRecordSet) {
       ctx.fillStyle = idle ? withAlpha(SEMANTIC.success, 0.55) : SEMANTIC.success;
       ctx.beginPath();
-      ctx.arc(x + w - 6, y + 6 + (pooled ? 2 : 0), 2.4, 0, Math.PI * 2);
+      ctx.arc(x + w - 6, y + 6, 2.4, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -616,13 +605,13 @@ export class DnsRenderer {
       // Up and able to serve, but no client is aiming at it.
       ctx.font = '600 10px "IBM Plex Mono", monospace';
       ctx.fillStyle = SURFACE.textDim;
-      ctx.fillText('idle', x + 5, y + 15 + (pooled ? 2 : 0));
+      ctx.fillText('idle', x + 5, y + 15);
       return;
     }
     const avail = serverAvailability(s);
     ctx.font = '700 12px "IBM Plex Mono", monospace';
     ctx.fillStyle = availColor(avail);
-    ctx.fillText(`${Math.round(avail * 100)}%`, x + 5, y + 15 + (pooled ? 2 : 0));
+    ctx.fillText(`${Math.round(avail * 100)}%`, x + 5, y + 15);
     if (h > 42) {
       ctx.font = '500 9px "IBM Plex Mono", monospace';
       ctx.fillStyle = SURFACE.textDim;
@@ -750,7 +739,23 @@ export class DnsRenderer {
     ctx.fillText(`OFFERED ${fmtRate(offered)}`, x + 10, y + 16);
     ctx.textAlign = 'right';
     ctx.fillStyle = avail >= sim.cfg.slaTarget ? SEMANTIC.success : avail >= 0.9 ? SEMANTIC.shed : SEMANTIC.timeout;
-    ctx.fillText(`AVAILABILITY ${(avail * 100).toFixed(1)}%`, x + w - 10, y + 16);
+    const availText = `AVAILABILITY ${(avail * 100).toFixed(1)}%`;
+    ctx.fillText(availText, x + w - 10, y + 16);
+
+    // Effective vs deployed capacity, between the two: how much of what is
+    // deployed clients can reach, flagged when it is less than they are offering.
+    const control = sim.dnsView();
+    if (control.deployedCapacity > 0) {
+      const share = control.reachableCapacity / control.deployedCapacity;
+      const text = `EFFECTIVE CAPACITY ${fmtRate(control.reachableCapacity)} of ${fmtRate(control.deployedCapacity)} DEPLOYED (${Math.round(share * 100)}%)`;
+      const left = x + 10 + ctx.measureText(`OFFERED ${fmtRate(offered)}`).width;
+      const right = x + w - 10 - ctx.measureText(availText).width;
+      if (right - left > ctx.measureText(text).width + 24) {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = control.reachableCapacity < f.offeredRate ? SEMANTIC.timeout : share < 0.995 ? SEMANTIC.shed : SURFACE.textDim;
+        ctx.fillText(text, (left + right) / 2, y + 16);
+      }
+    }
     ctx.textAlign = 'left';
 
     const barX = x + 10;
@@ -798,8 +803,9 @@ export class DnsRenderer {
     const ctx = this.ctx;
     const stateById = new Map(servers.map((s) => [s.id, s.state] as const));
     const avail = c.offeredRate > 1e-6 ? c.servedRate / c.offeredRate : 1;
-    const healthy = c.cachedSet.filter((id) => stateById.get(id) === 'healthy').length;
+    const healthy = c.pooled.filter((ip) => stateById.get(ip.id) === 'healthy').length;
     const dead = c.staleIds.length;
+    const heldOver = c.pooled.filter((ip) => !ip.inAnswer).length;
 
     const kindLabel =
       (c.kind === 'eks' ? '  ·  EKS / CoreDNS' : c.pinned ? '  ·  PINNED (ignores TTL)' : '  ·  direct') +
@@ -825,12 +831,18 @@ export class DnsRenderer {
       lines.push({ text: 'no EDNS0 / TCP retry — keeps the head of each answer', color: TRUNCATED_COLOR });
     }
     const poolLabel = c.kind === 'eks' ? 'CoreDNS pool (shared by pods)' : 'connection pool';
-    lines.push({ text: `${poolLabel}: ${c.cachedSet.length} IPs · ${healthy} up · ${dead} dead`, color: SURFACE.text });
+    lines.push({ text: `${poolLabel}: ${c.pooled.length} IPs · ${healthy} up · ${dead} dead`, color: SURFACE.text });
+    if (heldOver > 0) {
+      lines.push({
+        text: `DNS answer ${c.cachedSet.length} IPs · ${heldOver} more kept alive from older answers`,
+        color: SURFACE.textDim,
+      });
+    }
 
     ctx.font = '500 11px "IBM Plex Mono", monospace';
     let tw = 0;
     for (const l of lines) tw = Math.max(tw, ctx.measureText(l.text).width);
-    const dotsRows = Math.ceil(c.cachedSet.length / 16);
+    const dotsRows = Math.ceil(c.pooled.length / 16);
     const padX = 10;
     const lineH = 15;
     const boxW = Math.min(this.cssW - 16, Math.max(190, tw + 2 * padX));
@@ -857,14 +869,16 @@ export class DnsRenderer {
       ctx.fillText(l.text, bx + padX, ty);
       ty += lineH;
     }
-    // Pool dots: one per cached IP, colored by the target server's health.
+    // Pool dots: one per pooled IP, colored by the target server's health;
+    // dimmer when the IP is only held over from an older answer.
     ty += 2;
     let dx = bx + padX;
     let col = 0;
-    for (const id of c.cachedSet) {
-      const st = stateById.get(id);
+    for (const ip of c.pooled) {
+      const st = stateById.get(ip.id);
       const isDead = st === undefined || st === 'down';
-      ctx.fillStyle = isDead ? SEMANTIC.error : st === 'healthy' ? SEMANTIC.success : DRAIN_COLOR;
+      const tone = isDead ? SEMANTIC.error : st === 'healthy' ? SEMANTIC.success : DRAIN_COLOR;
+      ctx.fillStyle = ip.inAnswer ? tone : withAlpha(tone, 0.4);
       ctx.beginPath();
       ctx.arc(dx + 3, ty, 2.4, 0, Math.PI * 2);
       ctx.fill();
@@ -942,22 +956,14 @@ function isIdle(s: DnsServerView): boolean {
   return s.state === 'healthy' && s.assignedRate <= 1e-6;
 }
 
-function poolColor(pool: number): string {
-  return POOL_COLORS[pool % POOL_COLORS.length];
-}
-
 /** The control box's status-line segments describing the delivery tier. */
 function deliverySegments(d: DnsDeliveryView, advertised: number): string[] {
   const per = d.answerSize > 0 && d.answerSize < advertised ? `${d.answerSize} of ${advertised}` : 'all records';
   if (d.mode === 'cache') {
-    return [`cache holds ${d.cachedAnswer.length} of ${advertised}`, `refresh ${Math.ceil(d.msUntilRefresh / 1000)}s`];
+    return [`cache holds ${d.heldAnswer.length} of ${advertised}`, `refresh ${Math.ceil(d.msUntilRefresh / 1000)}s`];
   }
-  if (d.mode === 'pools') {
-    const answering = d.pools.filter((p) => p.answering).map((p) => p.index + 1);
-    return [
-      `${d.pools.length} pools (${d.pools.map((p) => p.size).join('/')})`,
-      d.steering === 'failover' ? `failover → pool ${answering[0] ?? '–'}` : 'random steering',
-    ];
+  if (d.mode === 'lb') {
+    return [`LB pool ${d.heldAnswer.length} of ${advertised}`, `re-resolve ${Math.ceil(d.msUntilRefresh / 1000)}s`];
   }
   return [`${per} per answer`];
 }

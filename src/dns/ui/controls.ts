@@ -15,7 +15,7 @@ import type { OptionDoc } from '../../optionDoc';
 import { compareSuccessRates } from '../../stats';
 import type { DnsSimulation } from '../engine/dnsSimulation';
 import { baseConfig, DNS_PRESETS } from '../engine/presets';
-import type { DnsDeliveryMode, DnsSimulationConfig, PoolSteering, TrafficShape } from '../engine/types';
+import type { DnsDeliveryMode, DnsSimulationConfig, TrafficShape } from '../engine/types';
 import { DnsLegend } from './legend';
 import { DnsOverview } from './overview';
 
@@ -98,7 +98,10 @@ const pct = (v: number) => `${Math.round(v * 100)}%`;
 
 /** True when delivery departs from "every client gets every record". */
 const deliveryActive = (c: DnsSimulationConfig) =>
-  c.delivery.mode === 'cache' || c.delivery.mode === 'pools' || c.delivery.answerSize > 0 || c.clients.nonEdnsFraction > 0;
+  c.delivery.mode === 'cache' || c.delivery.mode === 'lb' || c.delivery.answerSize > 0 || c.clients.nonEdnsFraction > 0;
+
+/** A cache or a load balancer: one held answer shared by every client. */
+const sharedAnswer = (c: DnsSimulationConfig) => c.delivery.mode === 'cache' || c.delivery.mode === 'lb';
 
 const GROUPS: GroupDef[] = [
   {
@@ -200,6 +203,14 @@ const GROUPS: GroupDef[] = [
           expect: 'The smaller it is against the fleet, the fewer servers truncated clients can ever reach — and the harder a fixed record order concentrates them.',
         },
       },
+      {
+        label: 'Connection keep-alive', min: 0, max: 600000, step: 5000, get: (c) => c.clients.connectionKeepAliveMs, set: (c, v) => (c.clients.connectionKeepAliveMs = v), format: (v) => (v === 0 ? 'off' : mins(v)),
+        info: {
+          what: 'How long a client’s pooled connections live before they are replaced. Off: no pooling — traffic follows the latest DNS answer at once.',
+          how: 'A re-resolved answer only steers NEW connections. Connections are replaced at an even rate and each replacement dials an IP from the answer held at that moment, so a client’s traffic follows the answers it held over this trailing window: an IP that just left the answer keeps its share and fades out over the window, and a new IP fills in over the same span. A connection to a dead server breaks at once.',
+          expect: 'Longer than the time between answer changes, it blends several answers together — a shared 20-IP answer is spread over the servers of the last few, softening the hot set. It also delays every DNS-driven change: new capacity takes this long to fill, on top of boot, publish, and TTL. It only matters when answers change; in a run started with it, pools open already blended.',
+        },
+      },
     ],
     toggles: [
       {
@@ -257,48 +268,35 @@ const GROUPS: GroupDef[] = [
     openWhen: deliveryActive,
     choices: [
       {
-        label: 'Answers come from', kind: 'structure',
+        label: 'Answers come from',
         options: [
           { value: 'direct', label: 'zone' },
           { value: 'cache', label: 'cache' },
-          { value: 'pools', label: 'LB pools' },
+          { value: 'lb', label: 'LB pool' },
         ],
         get: (c) => c.delivery.mode, set: (c, v) => (c.delivery.mode = v as DnsDeliveryMode),
         info: {
-          what: 'Who answers a client’s query. Zone: Route 53 answers each query itself. Cache: an intermediary (a DNS provider or resolver tier in front of the zone) asks the source once and replays that answer. LB pools: a DNS load balancer answers with the endpoints of one pool.',
-          how: 'Zone draws a fresh answer per query. Cache hands every client the same records until its cache expires, and only then returns to the source. LB pools splits the fleet into pools of “IPs per answer” and steers each query to one. A change reaches clients as they next re-resolve.',
-          expect: 'With every record in every answer the three behave alike. Once an answer is a subset, what matters is who shares it: per-client draws spread over the whole fleet; a shared cache or a pool puts everyone it serves on the same few servers.',
-        },
-      },
-      {
-        label: 'Pool steering', when: (c) => c.delivery.mode === 'pools',
-        options: [
-          { value: 'failover', label: 'failover' },
-          { value: 'random', label: 'random' },
-        ],
-        get: (c) => c.delivery.steering, set: (c, v) => (c.delivery.steering = v as PoolSteering),
-        info: {
-          what: 'How the load balancer picks the pool for an answer.',
-          how: 'Failover (Cloudflare’s default, steering “Off”) answers from the first pool that still has a healthy endpoint; the others stand by until it has none. Random picks a pool per query, weighting every pool equally whatever its size.',
-          expect: 'Failover uses one pool’s capacity at a time — the rest of the fleet is idle standby. Random uses them all, but a smaller pool draws the same share as a larger one, so its servers run hotter.',
+          what: 'Who answers a client’s query. Zone: Route 53 answers each query itself. Cache: an intermediary (a DNS provider or resolver tier in front of the zone) asks the source once and replays that answer. LB pool: a DNS load balancer hands out its one pool, which it fills by resolving the zone’s hostname.',
+          how: 'Zone draws a fresh answer per query. Cache hands every client the same records until its cache expires, and only then returns to the source. LB pool: whatever the balancer’s own lookup returned IS the pool; it health-checks those addresses, hands the healthy ones to every client with its own fixed TTL, and re-resolves on the source-refresh interval. A change reaches clients as they next re-resolve.',
+          expect: 'With every record in every answer the three behave alike. Once an answer is a subset, what matters is who shares it: per-client draws spread over the whole fleet; a cache or a load-balancer pool aims everyone at the same few servers until its next trip to the source.',
         },
       },
     ],
     knobs: [
       {
-        label: 'IPs per answer', min: 0, max: 50, step: 1, kind: 'structure', get: (c) => c.delivery.answerSize, set: (c, v) => (c.delivery.answerSize = v), format: (v) => (v === 0 ? 'all' : `${v} IPs`),
+        label: 'IPs per answer', min: 0, max: 50, step: 1, get: (c) => c.delivery.answerSize, set: (c, v) => (c.delivery.answerSize = v), format: (v) => (v === 0 ? 'all' : `${v} IPs`),
         info: {
           what: 'How many of the advertised records one answer carries — e.g. 20 of 50. “All” returns the whole record set.',
-          how: 'Zone and cache: the source draws a random subset of this size for each query it answers (Route 53 multivalue answers do this with 8). LB pools: this is the pool size — the fleet splits into pools of this many, and an answer is one pool.',
-          expect: 'No client can re-pick beyond the IPs it was handed, so a subset caps what the fast RST loop can reach. Whether the fleet as a whole stays in use depends on whether clients draw their own subset or share one.',
+          how: 'The source draws a random subset of this size for each query it answers (Route 53 multivalue answers do this with 8). For a cache or a load balancer that is one draw per trip to the source — so this is also the size of the cached answer, or of the load balancer’s pool.',
+          expect: 'No client can re-pick beyond the IPs it holds connections to, so a subset caps what the fast RST loop can reach. Whether the fleet as a whole stays in use depends on whether clients draw their own subset or share one.',
         },
       },
       {
-        label: 'Intermediary cache', min: 5000, max: 600000, step: 5000, when: (c) => c.delivery.mode === 'cache', get: (c) => c.delivery.cacheMs, set: (c, v) => (c.delivery.cacheMs = v), format: mins,
+        label: 'Source refresh', min: 5000, max: 600000, step: 5000, when: sharedAnswer, get: (c) => c.delivery.refreshMs, set: (c, v) => (c.delivery.refreshMs = v), format: mins,
         info: {
-          what: 'How long the intermediary replays one answer before going back to the source — normally the record’s TTL.',
-          how: 'The first query after expiry triggers one lookup at the source; every query until the next expiry is served that same answer.',
-          expect: 'With a subset answer, the same few servers take all the traffic for this long, then the load jumps to the next draw. It also adds to failover: a removed IP keeps being handed out until the cache expires.',
+          what: 'How long the intermediary holds one answer before it asks the source again — a cache’s hold time (normally the record’s TTL), or how often a load balancer re-resolves the hostname that fills its pool.',
+          how: 'The first query after it lapses triggers one lookup at the source; every query until the next is handed that same answer. Cloudflare re-resolves a hostname endpoint on each health check (60s by default) and may reuse a resolved address for up to 5s when answering.',
+          expect: 'With a subset answer, everyone is aimed at the same few servers for this long, then at the next draw. Shorter than the clients’ TTL, clients land on different draws and the fleet fills in; much longer than their connection keep-alive, the hot set stays sharp. It also adds to failover lag for a cache: a removed IP is handed out until the next refresh.',
         },
       },
     ],
@@ -315,8 +313,8 @@ const GROUPS: GroupDef[] = [
         label: 'Shuffle record order', get: (c) => c.delivery.shuffleOrder, set: (c, v) => (c.delivery.shuffleOrder = v),
         info: {
           what: 'Whether the server answering the client returns the records in a fresh random order on every response.',
-          how: 'Only truncated (non-EDNS) clients can tell — they keep the head of the list. Off, the order is whatever that server holds: record-set order from the zone, the order the intermediary cached, or pool order.',
-          expect: 'On spreads truncated clients across the answer. Off aims them all at the same head — permanently from the zone, or until the next refresh from a cache.',
+          how: 'Only truncated (non-EDNS) clients can tell — they keep the head of the list. Off, the order is whatever that server holds: record-set order from the zone, or the order the cache or load balancer received from the source.',
+          expect: 'On spreads truncated clients across the answer. Off aims them all at the same head — permanently from the zone, or until the next source refresh from a cache or load balancer.',
         },
       },
     ],
@@ -477,7 +475,7 @@ const GROUPS: GroupDef[] = [
 
 type Totals = DnsSimulation['metrics']['totals'];
 
-const TOTAL_METRICS: Array<{ key: string; color: string; value(t: Totals): string }> = [
+const TOTAL_METRICS: Array<{ key: string; color: string; value(t: Totals): string; wide?: boolean }> = [
   { key: 'availability', color: 'var(--ok)', value: (t) => `${(t.offered > 0 ? (t.served / t.offered) * 100 : 100).toFixed(2)}%` },
   { key: 'lost·impr', color: 'var(--bad)', value: (t) => fmtBig(t.lostImpressions) },
   { key: 'served', color: 'var(--ok)', value: (t) => fmtBig(t.served) },
@@ -487,6 +485,8 @@ const TOTAL_METRICS: Array<{ key: string; color: string; value(t: Totals): strin
   { key: 'scale-outs', color: 'var(--info)', value: (t) => String(t.scaleOutEvents) },
   { key: 'replacements', color: 'var(--info)', value: (t) => String(t.serverReplacements) },
   { key: 'fleet use', color: 'var(--ok)', value: (t) => `${(t.provisionedSeconds > 0 ? (t.servedSeconds / t.provisionedSeconds) * 100 : 0).toFixed(0)}%` },
+  // Capacity clients could reach, as a share of what was deployed, over the run.
+  { key: 'effective ÷ deployed cap', color: 'var(--info)', wide: true, value: (t) => `${(t.provisionedSeconds > 0 ? (t.reachableSeconds / t.provisionedSeconds) * 100 : 100).toFixed(0)}%` },
 ];
 
 
@@ -1049,7 +1049,7 @@ export class DnsControlPanel {
 function totalsHtmlSingle(sim: DnsSimulation): string {
   const t = sim.metrics.totals;
   return TOTAL_METRICS.map(
-    (m) => `<div class="total"><span style="color:${m.color}">${m.value(t)}</span><label>${m.key}</label></div>`,
+    (m) => `<div class="total${m.wide ? ' total-wide' : ''}"><span style="color:${m.color}">${m.value(t)}</span><label>${m.key}</label></div>`,
   ).join('');
 }
 
