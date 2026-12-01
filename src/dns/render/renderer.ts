@@ -1,10 +1,13 @@
 /**
  * Canvas renderer for the DNS load-distribution model — a fleet dashboard with
  * live motion. It draws the Route53 control box (advertised record set, TTL,
- * the publisher-Lambda countdown), client-cohort tiles (per-cohort availability,
- * offered rate, TTL countdown, connection-pool state, and a stale ring when a
- * cohort still caches a dead IP), the server grid (lifecycle state + per-server
- * availability + load), the animated traffic flow, and a bottom outcome bar.
+ * the publisher-Lambda countdown, and — when answers are partial or shared — a
+ * second row showing which of those records clients are actually handed),
+ * client-cohort tiles (per-cohort availability, offered rate, TTL countdown,
+ * connection-pool state, and a stale ring when a cohort still caches a dead
+ * IP), the server grid (lifecycle state + per-server availability + load, with
+ * servers no client is aiming at ghosted out), the animated traffic flow, and a
+ * bottom outcome bar.
  *
  * Motion keeps the board from reading as static: the traffic pipe flows, cohort
  * tiles flash on each DNS re-resolution, overloaded servers pulse, and the
@@ -17,10 +20,18 @@
 
 import { loadColor, SEMANTIC, SURFACE, withAlpha } from '../../render/colors';
 import type { DnsSimulation } from '../engine/dnsSimulation';
-import type { DnsClientView, DnsServerView, ServerState } from '../engine/types';
+import type { DnsClientView, DnsControlView, DnsDeliveryView, DnsServerView, ServerState } from '../engine/types';
 
 const DOWN_COLOR = '#7a2a3a';
 const DRAIN_COLOR = SEMANTIC.shed;
+/** Records in the answer clients are being handed (the delivery row). */
+const HANDED_COLOR = SEMANTIC.inFlight;
+/** Truncated (non-EDNS) cohorts, and the head of the answer they keep. */
+const TRUNCATED_COLOR = SEMANTIC.retry;
+/** One tint per load-balancer pool, cycled. */
+const POOL_COLORS = [SEMANTIC.inFlight, SEMANTIC.retry, SEMANTIC.shed, SEMANTIC.tlsPulse, SEMANTIC.success];
+/** Width reserved left of the record strips for their row labels. */
+const STRIP_LABEL_W = 62;
 /** Re-resolution flash duration (sim ms) — long enough to see at high speed-up. */
 const RESOLVE_FLASH_MS = 2500;
 /** Lambda-republish flash duration (sim ms). */
@@ -54,6 +65,8 @@ export class DnsRenderer {
   /** Tracks the advertised set to flash the box when the Lambda republishes. */
   private prevAdvKey = '';
   private lambdaFlashAt = -1e9;
+  /** Share of offered load whose cohort caches each server (delivery row, zone mode). */
+  private coverage = new Map<number, number>();
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -94,7 +107,9 @@ export class DnsRenderer {
     this.drawBackdrop(w, h);
     if (w < 220 || h < 140) return;
 
-    const dnsH = Math.min(86, h * 0.2);
+    const control = sim.dnsView();
+    // The delivery row needs its own band under the record set.
+    const dnsH = control.delivery.active ? Math.min(104, h * 0.26) : Math.min(86, h * 0.2);
     const topY = 8;
     const outcomeH = 54;
     const mainTop = topY + dnsH + 14;
@@ -122,13 +137,19 @@ export class DnsRenderer {
     serverViews.forEach((s, i) => this.serverRectById.set(s.id, serverRects[i]));
     const cohortInner = box(clientsRect.x + 8, clientsRect.y + 28, clientsRect.w - 16, clientsRect.h - 36);
     this.cohortRects = gridRects(cohortInner, cohortViews.length);
+    this.coverage.clear();
+    if (control.delivery.active) {
+      for (const c of cohortViews) {
+        for (const id of c.cachedSet) this.coverage.set(id, (this.coverage.get(id) ?? 0) + c.offeredRate);
+      }
+    }
 
     this.drawFlow(sim, clientsRect, serversRect);
     this.drawStaleLinks(cohortViews, serverViews, now);
     this.drawClients(sim, clientsRect, cohortViews, now);
-    this.drawServers(serverViews, serverRects, now);
+    this.drawServers(serverViews, serverRects, now, control.delivery);
     this.drawBidders(sim, biddersX, mainTop, biddersW, mainH, serversX + serversW);
-    this.drawDnsBox(sim, clientsX, topY, w - clientsX - w * 0.02, dnsH);
+    this.drawDnsBox(sim, control, serverViews, clientsX, topY, w - clientsX - w * 0.02, dnsH);
     this.drawOutcomeBar(sim, clientsX, h - outcomeH - 6, w - clientsX - w * 0.02, outcomeH - 6);
 
     this.drawHoverTooltip(serverViews, now);
@@ -150,10 +171,18 @@ export class DnsRenderer {
 
   // -- Route53 control box ----------------------------------------------------
 
-  private drawDnsBox(sim: DnsSimulation, x: number, y: number, w: number, h: number): void {
+  private drawDnsBox(
+    sim: DnsSimulation,
+    v: DnsControlView,
+    servers: DnsServerView[],
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+  ): void {
     const ctx = this.ctx;
-    const v = sim.dnsView();
     const now = sim.now;
+    const d = v.delivery;
 
     // Detect a republish (advertised set changed) → flash.
     const key = v.advertised.join(',');
@@ -174,25 +203,39 @@ export class DnsRenderer {
     ctx.textAlign = 'left';
     ctx.fillText('ROUTE 53 — ADVERTISED RECORD SET (RTB Fabric Lambda)', x + 12, y + 19);
 
+    // Status line: the record set, then how much of the fleet clients reach.
+    // Trailing segments drop off rather than run under the Lambda countdown.
     ctx.font = '600 11px "IBM Plex Mono", monospace';
     ctx.fillStyle = SURFACE.textDim;
-    ctx.fillText(
-      `${v.advertisedCount}/${v.totalServers} IPs · healthy-known ${v.healthyKnownCount} · TTL ${(v.ttlMs / 1000).toFixed(0)}s`,
-      x + 12,
-      y + 36,
-    );
+    const segments = [
+      `${v.advertisedCount}/${v.totalServers} IPs`,
+      `healthy-known ${v.healthyKnownCount}`,
+      `TTL ${(v.ttlMs / 1000).toFixed(0)}s`,
+    ];
+    if (d.active) segments.push(`taking traffic ${v.inUseCount}/${v.servingCount}`, ...deliverySegments(d, v.advertisedCount));
+    const lineMax = w - 24 - 104;
+    let line = segments.join(' · ');
+    while (segments.length > 3 && ctx.measureText(line).width > lineMax) {
+      segments.pop();
+      line = segments.join(' · ');
+    }
+    ctx.fillText(line, x + 12, y + 36);
 
-    // Record-set strip: one cell per server in id order.
-    const servers = sim.serverViews();
-    const stripX = x + 12;
-    const stripY = y + 44;
-    const stripW = w - 24;
+    // Record strips: one cell per server in id order. With delivery in play the
+    // band splits in two — what the zone advertises, and what clients are handed.
+    const stripTop = y + 44;
+    const bandH = h - (stripTop - y) - 8;
+    const labelW = d.active ? STRIP_LABEL_W : 0;
+    const stripX = x + 12 + labelW;
+    const stripW = w - 24 - labelW;
     const cellGap = 2;
     const cells = Math.max(1, servers.length);
     const cw = Math.max(3, Math.min(16, (stripW - (cells - 1) * cellGap) / cells));
+    const rowGap = d.active ? 4 : 0;
+    const rowH = d.active ? (bandH - rowGap) / 2 : bandH;
+
     for (let i = 0; i < servers.length; i++) {
       const s = servers[i];
-      const cx = stripX + i * (cw + cellGap);
       let col: string;
       if (s.inDnsRecordSet) {
         col = s.state === 'down' ? DOWN_COLOR : s.state === 'healthy' ? SEMANTIC.success : DRAIN_COLOR;
@@ -202,7 +245,28 @@ export class DnsRenderer {
         col = withAlpha(SURFACE.textFaint, 0.5);
       }
       ctx.fillStyle = col;
-      ctx.fillRect(cx, stripY, cw, h - (stripY - y) - 8);
+      ctx.fillRect(stripX + i * (cw + cellGap), stripTop, cw, rowH);
+    }
+
+    if (d.active && rowH >= 2) {
+      const rowY = stripTop + rowH + rowGap;
+      const refreshed = d.mode === 'cache' ? clamp01(1 - (now - d.lastRefreshAt) / LAMBDA_FLASH_MS) : 0;
+      this.drawDeliveryRow(sim, d, servers, stripX, rowY, cw, cellGap, rowH);
+      if (rowH >= 8) {
+        ctx.font = '600 9px "IBM Plex Mono", monospace';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = SURFACE.textDim;
+        ctx.fillText('ZONE', x + 12, stripTop + rowH / 2);
+        ctx.fillStyle = refreshed > 0 ? withAlpha(HANDED_COLOR, 0.6 + 0.4 * refreshed) : SURFACE.textDim;
+        ctx.fillText(d.mode === 'cache' ? 'CACHE' : d.mode === 'pools' ? 'LB POOLS' : 'CLIENTS', x + 12, rowY + rowH / 2);
+        ctx.textBaseline = 'alphabetic';
+      }
+      // A fresh answer from the source: ring the row it just replaced.
+      if (refreshed > 0) {
+        ctx.strokeStyle = withAlpha(HANDED_COLOR, refreshed);
+        ctx.lineWidth = 1;
+        ctx.strokeRect(stripX - 2.5, rowY - 2.5, cells * (cw + cellGap) - cellGap + 5, rowH + 5);
+      }
     }
 
     // Publisher-Lambda countdown + fail-open flag (right aligned, with a bar).
@@ -224,6 +288,64 @@ export class DnsRenderer {
       ctx.fillRect(bx, y + 26, bw * frac, 4);
     }
     ctx.textAlign = 'left';
+  }
+
+  /**
+   * The delivery row: under each record cell, whether clients are being handed
+   * that record. A cache lights the records of the answer it is replaying; a
+   * load balancer tints each pool and lights the ones answering; a zone that
+   * answers per query shows how much of the client load holds each record.
+   */
+  private drawDeliveryRow(
+    sim: DnsSimulation,
+    d: DnsDeliveryView,
+    servers: DnsServerView[],
+    stripX: number,
+    rowY: number,
+    cw: number,
+    cellGap: number,
+    rowH: number,
+  ): void {
+    const ctx = this.ctx;
+    const faint = withAlpha(SURFACE.textFaint, 0.3);
+    const cellX = (i: number) => stripX + i * (cw + cellGap);
+
+    if (d.mode === 'cache') {
+      const held = new Set(d.cachedAnswer);
+      // With a fixed order, truncated clients all keep the same head of the answer.
+      const fit = sim.cfg.clients.truncatedAnswerSize;
+      const sharedHead =
+        !sim.cfg.delivery.shuffleOrder && sim.cfg.clients.nonEdnsFraction > 0 && d.cachedAnswer.length > fit
+          ? new Set(d.cachedAnswer.slice(0, fit))
+          : null;
+      servers.forEach((s, i) => {
+        ctx.fillStyle = held.has(s.id) ? withAlpha(HANDED_COLOR, 0.9) : faint;
+        ctx.fillRect(cellX(i), rowY, cw, rowH);
+        if (sharedHead?.has(s.id)) {
+          ctx.fillStyle = TRUNCATED_COLOR;
+          ctx.fillRect(cellX(i), rowY, cw, Math.min(rowH, Math.max(2, rowH * 0.35)));
+        }
+      });
+      return;
+    }
+
+    if (d.mode === 'pools') {
+      const answering = new Set(d.pools.filter((p) => p.answering).map((p) => p.index));
+      servers.forEach((s, i) => {
+        if (s.state === 'down') ctx.fillStyle = faint;
+        else ctx.fillStyle = withAlpha(poolColor(s.pool), s.inDnsRecordSet && answering.has(s.pool) ? 0.9 : 0.22);
+        ctx.fillRect(cellX(i), rowY, cw, rowH);
+      });
+      return;
+    }
+
+    let max = 0;
+    for (const share of this.coverage.values()) max = Math.max(max, share);
+    servers.forEach((s, i) => {
+      const share = this.coverage.get(s.id) ?? 0;
+      ctx.fillStyle = share > 0 && max > 0 ? withAlpha(HANDED_COLOR, 0.15 + 0.75 * (share / max)) : faint;
+      ctx.fillRect(cellX(i), rowY, cw, rowH);
+    });
   }
 
   // -- Clients ----------------------------------------------------------------
@@ -301,6 +423,14 @@ export class DnsRenderer {
       ctx.font = '600 9px "IBM Plex Mono", monospace';
       ctx.fillStyle = c.kind === 'eks' ? SEMANTIC.tlsPulse : SURFACE.textDim;
       ctx.fillText(c.kind === 'eks' ? `C${c.id} ⎈EKS` : `C${c.id}`, x + 5, y + 12);
+      // Truncated cohort: scissors in the free corner, clear of the pool strip.
+      if (c.nonEdns) {
+        ctx.font = '600 12px "IBM Plex Mono", monospace';
+        ctx.fillStyle = TRUNCATED_COLOR;
+        ctx.textAlign = 'right';
+        ctx.fillText('✂', x + w - 4, y + h - 5);
+        ctx.textAlign = 'left';
+      }
       // Availability headline.
       ctx.font = '700 16px "IBM Plex Mono", monospace';
       ctx.fillStyle = col;
@@ -329,6 +459,10 @@ export class DnsRenderer {
       if (c.pinned) {
         ctx.fillStyle = withAlpha('#000000', 0.55);
         ctx.fillRect(x, y, Math.max(2, w * 0.32), 3);
+      }
+      if (c.nonEdns) {
+        ctx.fillStyle = TRUNCATED_COLOR;
+        ctx.fillRect(x, y + h - 3, Math.max(2, w * 0.32), 3);
       }
     }
   }
@@ -380,19 +514,20 @@ export class DnsRenderer {
 
   // -- Servers ----------------------------------------------------------------
 
-  private drawServers(servers: DnsServerView[], rects: Rect[], now: number): void {
+  private drawServers(servers: DnsServerView[], rects: Rect[], now: number, delivery: DnsDeliveryView): void {
     const ctx = this.ctx;
     ctx.font = '600 12px "Big Shoulders", "Arial Narrow", sans-serif';
     ctx.fillStyle = SURFACE.textFaint;
     ctx.textAlign = 'left';
     if (rects[0]) ctx.fillText('RTB FABRIC SERVERS', rects[0].x, rects[0].y - 6);
+    const pooled = delivery.mode === 'pools';
     servers.forEach((s, i) => {
       const r = rects[i];
-      if (r) this.drawServerTile(s, r, now);
+      if (r) this.drawServerTile(s, r, now, pooled);
     });
   }
 
-  private drawServerTile(s: DnsServerView, rect: Rect, now: number): void {
+  private drawServerTile(s: DnsServerView, rect: Rect, now: number, pooled: boolean): void {
     const ctx = this.ctx;
     const gap = Math.min(5, rect.w * 0.08);
     const x = rect.x + gap / 2;
@@ -400,7 +535,8 @@ export class DnsRenderer {
     const w = rect.w - gap;
     const h = rect.h - gap;
     const fill = this.serverFill(s);
-    ctx.fillStyle = withAlpha(fill, s.state === 'down' ? 0.5 : 0.22);
+    const idle = isIdle(s);
+    ctx.fillStyle = withAlpha(fill, s.state === 'down' ? 0.5 : idle ? 0.35 : 0.22);
     // Overloaded + down servers pulse so they draw the eye.
     let border = withAlpha(fill, 0.9);
     let lw = 1;
@@ -419,10 +555,16 @@ export class DnsRenderer {
     ctx.fill();
     ctx.stroke();
 
+    // Load-balancer pool: a tinted cap, so a pool reads as a block of tiles.
+    if (pooled && s.state !== 'down') {
+      ctx.fillStyle = withAlpha(poolColor(s.pool), 0.9);
+      ctx.fillRect(x + 2, y + 1, w - 4, 2.5);
+    }
+
     if (s.inDnsRecordSet) {
-      ctx.fillStyle = SEMANTIC.success;
+      ctx.fillStyle = idle ? withAlpha(SEMANTIC.success, 0.55) : SEMANTIC.success;
       ctx.beginPath();
-      ctx.arc(x + w - 6, y + 6, 2.4, 0, Math.PI * 2);
+      ctx.arc(x + w - 6, y + 6 + (pooled ? 2 : 0), 2.4, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -470,10 +612,17 @@ export class DnsRenderer {
       ctx.fillText('drain', x + 5, y + 14);
       return;
     }
+    if (idle) {
+      // Up and able to serve, but no client is aiming at it.
+      ctx.font = '600 10px "IBM Plex Mono", monospace';
+      ctx.fillStyle = SURFACE.textDim;
+      ctx.fillText('idle', x + 5, y + 15 + (pooled ? 2 : 0));
+      return;
+    }
     const avail = serverAvailability(s);
     ctx.font = '700 12px "IBM Plex Mono", monospace';
     ctx.fillStyle = availColor(avail);
-    ctx.fillText(`${Math.round(avail * 100)}%`, x + 5, y + 15);
+    ctx.fillText(`${Math.round(avail * 100)}%`, x + 5, y + 15 + (pooled ? 2 : 0));
     if (h > 42) {
       ctx.font = '500 9px "IBM Plex Mono", monospace';
       ctx.fillStyle = SURFACE.textDim;
@@ -490,7 +639,7 @@ export class DnsRenderer {
       case 'down':
         return DOWN_COLOR;
       case 'healthy':
-        return availColor(serverAvailability(s));
+        return isIdle(s) ? SEMANTIC.idle : availColor(serverAvailability(s));
     }
   }
 
@@ -652,7 +801,9 @@ export class DnsRenderer {
     const healthy = c.cachedSet.filter((id) => stateById.get(id) === 'healthy').length;
     const dead = c.staleIds.length;
 
-    const kindLabel = c.kind === 'eks' ? '  ·  EKS / CoreDNS' : c.pinned ? '  ·  PINNED (ignores TTL)' : '  ·  direct';
+    const kindLabel =
+      (c.kind === 'eks' ? '  ·  EKS / CoreDNS' : c.pinned ? '  ·  PINNED (ignores TTL)' : '  ·  direct') +
+      (c.nonEdns ? '  ·  ✂ non-EDNS' : '');
     const lines: { text: string; color: string }[] = [
       { text: `Client cohort C${c.id}${kindLabel}`, color: SURFACE.text },
       { text: `availability  ${(avail * 100).toFixed(1)}%`, color: availColor(avail) },
@@ -669,6 +820,9 @@ export class DnsRenderer {
       });
     } else {
       lines.push({ text: `re-resolve (TTL) in ${Math.ceil(c.msUntilReResolve / 1000)}s`, color: SURFACE.textDim });
+    }
+    if (c.nonEdns) {
+      lines.push({ text: 'no EDNS0 / TCP retry — keeps the head of each answer', color: TRUNCATED_COLOR });
     }
     const poolLabel = c.kind === 'eks' ? 'CoreDNS pool (shared by pods)' : 'connection pool';
     lines.push({ text: `${poolLabel}: ${c.cachedSet.length} IPs · ${healthy} up · ${dead} dead`, color: SURFACE.text });
@@ -781,6 +935,31 @@ function roundRectPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: n
 function fmtRate(v: number): string {
   if (v >= 1000) return `${(v / 1000).toFixed(1)}k/s`;
   return `${Math.round(v)}/s`;
+}
+
+/** A healthy server that no client is sending anything to. */
+function isIdle(s: DnsServerView): boolean {
+  return s.state === 'healthy' && s.assignedRate <= 1e-6;
+}
+
+function poolColor(pool: number): string {
+  return POOL_COLORS[pool % POOL_COLORS.length];
+}
+
+/** The control box's status-line segments describing the delivery tier. */
+function deliverySegments(d: DnsDeliveryView, advertised: number): string[] {
+  const per = d.answerSize > 0 && d.answerSize < advertised ? `${d.answerSize} of ${advertised}` : 'all records';
+  if (d.mode === 'cache') {
+    return [`cache holds ${d.cachedAnswer.length} of ${advertised}`, `refresh ${Math.ceil(d.msUntilRefresh / 1000)}s`];
+  }
+  if (d.mode === 'pools') {
+    const answering = d.pools.filter((p) => p.answering).map((p) => p.index + 1);
+    return [
+      `${d.pools.length} pools (${d.pools.map((p) => p.size).join('/')})`,
+      d.steering === 'failover' ? `failover → pool ${answering[0] ?? '–'}` : 'random steering',
+    ];
+  }
+  return [`${per} per answer`];
 }
 
 /** Per-server availability: fraction of traffic routed here it served. */

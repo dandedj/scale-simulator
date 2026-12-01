@@ -10,12 +10,12 @@
  * selected with the SIM A / SIM B tabs.
  */
 
-import { PROBE_NUMBER, pathOfSetter } from '../../deeplink';
+import { PROBE_NUMBER, PROBE_STRING, pathOfSetter } from '../../deeplink';
 import type { OptionDoc } from '../../optionDoc';
 import { compareSuccessRates } from '../../stats';
 import type { DnsSimulation } from '../engine/dnsSimulation';
 import { baseConfig, DNS_PRESETS } from '../engine/presets';
-import type { DnsSimulationConfig, TrafficShape } from '../engine/types';
+import type { DnsDeliveryMode, DnsSimulationConfig, PoolSteering, TrafficShape } from '../engine/types';
 import { DnsLegend } from './legend';
 import { DnsOverview } from './overview';
 
@@ -56,6 +56,8 @@ interface KnobDef {
   get(c: DnsSimulationConfig): number;
   set(c: DnsSimulationConfig, v: number): void;
   format?(v: number): string;
+  /** Shown only while this holds — a setting that belongs to one delivery mode. */
+  when?(c: DnsSimulationConfig): boolean;
   info?: SettingInfo;
 }
 
@@ -63,7 +65,30 @@ interface ToggleDef {
   label: string;
   get(c: DnsSimulationConfig): boolean;
   set(c: DnsSimulationConfig, v: boolean): void;
+  when?(c: DnsSimulationConfig): boolean;
   info?: SettingInfo;
+}
+
+/** A pick-one setting, drawn as a segmented selector. */
+interface ChoiceDef {
+  label: string;
+  options: Array<{ value: string; label: string }>;
+  kind?: 'rate' | 'structure' | 'plain';
+  get(c: DnsSimulationConfig): string;
+  set(c: DnsSimulationConfig, v: string): void;
+  when?(c: DnsSimulationConfig): boolean;
+  info?: SettingInfo;
+}
+
+interface GroupDef {
+  name: string;
+  scope: KnobScope;
+  /** Drawn first, above the toggles and knobs. */
+  choices?: ChoiceDef[];
+  knobs: KnobDef[];
+  toggles: ToggleDef[];
+  /** Unfold the group when a loaded configuration makes it the one to look at. */
+  openWhen?(c: DnsSimulationConfig): boolean;
 }
 
 const secs = (v: number) => `${(v / 1000).toFixed(0)}s`;
@@ -71,7 +96,11 @@ const mins = (v: number) => (v >= 60_000 ? `${(v / 60_000).toFixed(1)}m` : `${(v
 const perSec = (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(0)}k/s` : `${Math.round(v)}/s`);
 const pct = (v: number) => `${Math.round(v * 100)}%`;
 
-const GROUPS: Array<{ name: string; scope: KnobScope; knobs: KnobDef[]; toggles: ToggleDef[] }> = [
+/** True when delivery departs from "every client gets every record". */
+const deliveryActive = (c: DnsSimulationConfig) =>
+  c.delivery.mode === 'cache' || c.delivery.mode === 'pools' || c.delivery.answerSize > 0 || c.clients.nonEdnsFraction > 0;
+
+const GROUPS: GroupDef[] = [
   {
     name: 'Traffic',
     scope: 'global',
@@ -155,6 +184,22 @@ const GROUPS: Array<{ name: string; scope: KnobScope; knobs: KnobDef[]; toggles:
           expect: 'Below the zone TTL it makes EKS clusters fresher than direct clients; at/above it, the zone TTL governs. The classic EKS lever for how fast clusters pick up DNS changes.',
         },
       },
+      {
+        label: 'Non-EDNS clients', min: 0, max: 1, step: 0.05, get: (c) => c.clients.nonEdnsFraction, set: (c, v) => (c.clients.nonEdnsFraction = v), format: pct,
+        info: {
+          what: 'Fraction of cohorts whose resolver path has no EDNS0 and no TCP retry, so a 512-byte UDP answer is all they ever see.',
+          how: 'An answer too big for 512 bytes arrives truncated and these clients keep only the records at its head. EDNS clients (or ones that retry over TCP) get the whole answer. Marked ✂ on the cohort tiles; applies as each cohort next re-resolves.',
+          expect: 'Harmless while the answering server shuffles record order per response — each truncated client keeps a different head. With a fixed order they all keep the SAME head, and those servers carry the truncated clients on top of their share of everyone else.',
+        },
+      },
+      {
+        label: 'Truncated answer', min: 1, max: 60, step: 1, get: (c) => c.clients.truncatedAnswerSize, set: (c, v) => (c.clients.truncatedAnswerSize = v), format: (v) => `${v} IPs`,
+        info: {
+          what: 'How many records a non-EDNS client keeps from one answer.',
+          how: 'A 512-byte response holds a 12-byte header, the question, and 16 bytes per A record — 20 to 29 addresses depending on the name, about half that for AAAA. Answers at or under this size are not truncated.',
+          expect: 'The smaller it is against the fleet, the fewer servers truncated clients can ever reach — and the harder a fixed record order concentrates them.',
+        },
+      },
     ],
     toggles: [
       {
@@ -205,6 +250,76 @@ const GROUPS: Array<{ name: string; scope: KnobScope; knobs: KnobDef[]; toggles:
       },
     ],
     toggles: [],
+  },
+  {
+    name: 'DNS delivery (intermediary)',
+    scope: 'sim',
+    openWhen: deliveryActive,
+    choices: [
+      {
+        label: 'Answers come from', kind: 'structure',
+        options: [
+          { value: 'direct', label: 'zone' },
+          { value: 'cache', label: 'cache' },
+          { value: 'pools', label: 'LB pools' },
+        ],
+        get: (c) => c.delivery.mode, set: (c, v) => (c.delivery.mode = v as DnsDeliveryMode),
+        info: {
+          what: 'Who answers a client’s query. Zone: Route 53 answers each query itself. Cache: an intermediary (a DNS provider or resolver tier in front of the zone) asks the source once and replays that answer. LB pools: a DNS load balancer answers with the endpoints of one pool.',
+          how: 'Zone draws a fresh answer per query. Cache hands every client the same records until its cache expires, and only then returns to the source. LB pools splits the fleet into pools of “IPs per answer” and steers each query to one. A change reaches clients as they next re-resolve.',
+          expect: 'With every record in every answer the three behave alike. Once an answer is a subset, what matters is who shares it: per-client draws spread over the whole fleet; a shared cache or a pool puts everyone it serves on the same few servers.',
+        },
+      },
+      {
+        label: 'Pool steering', when: (c) => c.delivery.mode === 'pools',
+        options: [
+          { value: 'failover', label: 'failover' },
+          { value: 'random', label: 'random' },
+        ],
+        get: (c) => c.delivery.steering, set: (c, v) => (c.delivery.steering = v as PoolSteering),
+        info: {
+          what: 'How the load balancer picks the pool for an answer.',
+          how: 'Failover (Cloudflare’s default, steering “Off”) answers from the first pool that still has a healthy endpoint; the others stand by until it has none. Random picks a pool per query, weighting every pool equally whatever its size.',
+          expect: 'Failover uses one pool’s capacity at a time — the rest of the fleet is idle standby. Random uses them all, but a smaller pool draws the same share as a larger one, so its servers run hotter.',
+        },
+      },
+    ],
+    knobs: [
+      {
+        label: 'IPs per answer', min: 0, max: 50, step: 1, kind: 'structure', get: (c) => c.delivery.answerSize, set: (c, v) => (c.delivery.answerSize = v), format: (v) => (v === 0 ? 'all' : `${v} IPs`),
+        info: {
+          what: 'How many of the advertised records one answer carries — e.g. 20 of 50. “All” returns the whole record set.',
+          how: 'Zone and cache: the source draws a random subset of this size for each query it answers (Route 53 multivalue answers do this with 8). LB pools: this is the pool size — the fleet splits into pools of this many, and an answer is one pool.',
+          expect: 'No client can re-pick beyond the IPs it was handed, so a subset caps what the fast RST loop can reach. Whether the fleet as a whole stays in use depends on whether clients draw their own subset or share one.',
+        },
+      },
+      {
+        label: 'Intermediary cache', min: 5000, max: 600000, step: 5000, when: (c) => c.delivery.mode === 'cache', get: (c) => c.delivery.cacheMs, set: (c, v) => (c.delivery.cacheMs = v), format: mins,
+        info: {
+          what: 'How long the intermediary replays one answer before going back to the source — normally the record’s TTL.',
+          how: 'The first query after expiry triggers one lookup at the source; every query until the next expiry is served that same answer.',
+          expect: 'With a subset answer, the same few servers take all the traffic for this long, then the load jumps to the next draw. It also adds to failover: a removed IP keeps being handed out until the cache expires.',
+        },
+      },
+    ],
+    toggles: [
+      {
+        label: 'Clients get remaining TTL', when: (c) => c.delivery.mode === 'cache', get: (c) => c.delivery.passRemainingTtl, set: (c, v) => (c.delivery.passRemainingTtl = v),
+        info: {
+          what: 'Whether the intermediary hands out an answer’s remaining lifetime as its TTL, as a caching resolver does.',
+          how: 'On: every client cache expires together with the intermediary’s, so the whole population moves to the next answer at once. Off: each answer carries the full zone TTL, so clients move across on their own clocks.',
+          expect: 'On, exactly one answer’s servers are in use at a time and the load jumps between sets. Off, the old and new answers overlap — more servers in use, a smoother hand-over, and a removed IP lingers for cache + TTL.',
+        },
+      },
+      {
+        label: 'Shuffle record order', get: (c) => c.delivery.shuffleOrder, set: (c, v) => (c.delivery.shuffleOrder = v),
+        info: {
+          what: 'Whether the server answering the client returns the records in a fresh random order on every response.',
+          how: 'Only truncated (non-EDNS) clients can tell — they keep the head of the list. Off, the order is whatever that server holds: record-set order from the zone, the order the intermediary cached, or pool order.',
+          expect: 'On spreads truncated clients across the answer. Off aims them all at the same head — permanently from the zone, or until the next refresh from a cache.',
+        },
+      },
+    ],
   },
   {
     name: 'Server health (Lambda)',
@@ -383,6 +498,18 @@ export function describeDnsOptions(): OptionDoc[] {
   const base = baseConfig();
   const out: OptionDoc[] = [];
   for (const group of GROUPS) {
+    for (const c of group.choices ?? []) {
+      const value = c.get(base);
+      out.push({
+        group: group.name,
+        label: c.label,
+        path: pathOfSetter(base, c.set as (cfg: DnsSimulationConfig, v: never) => void, PROBE_STRING),
+        kind: 'choice',
+        choices: c.options.map((o) => o.label),
+        value: c.options.find((o) => o.value === value)?.label ?? value,
+        info: c.info,
+      });
+    }
     for (const k of group.knobs) {
       const fmt = k.format ?? ((v: number) => String(v));
       out.push({
@@ -572,7 +699,7 @@ export class DnsControlPanel {
       cmp.appendChild(row);
     });
     cmp.appendChild(
-      el('div', 'scenario-note', 'A scenario sets that sim’s DNS, health, server & scaling tuning; the offered load (Traffic) applies to both sims.'),
+      el('div', 'scenario-note', 'A scenario sets that sim’s DNS, delivery, health, server & scaling tuning; the offered load (Traffic) applies to both sims.'),
     );
     const helpBtn = el('button', 'btn btn-small', 'ⓘ INSTRUCTIONS');
     helpBtn.addEventListener('click', () => this.hooks.showCompareHelp());
@@ -616,17 +743,32 @@ export class DnsControlPanel {
       details.appendChild(summary);
 
       if (group.name === 'Traffic') details.appendChild(this.buildShapeSelector());
+      const openWhen = group.openWhen;
+      if (openWhen) {
+        // Only ever unfolds: a group the user opened stays open.
+        this.refreshers.push(() => {
+          if (openWhen(this.cfgFor(group.scope))) details.open = true;
+        });
+      }
+
+      for (const choice of group.choices ?? []) details.appendChild(this.buildChoice(group.scope, choice));
 
       for (const toggle of group.toggles) {
         const row = el('label', 'toggle-row');
         const input = document.createElement('input');
         input.type = 'checkbox';
-        const sync = () => (input.checked = toggle.get(this.cfgFor(group.scope)));
+        const info = toggle.info ? this.buildInfo(toggle.info) : null;
+        const sync = () => {
+          const cfg = this.cfgFor(group.scope);
+          const hidden = toggle.when ? !toggle.when(cfg) : false;
+          row.classList.toggle('hidden', hidden);
+          info?.panel.classList.toggle('hidden', hidden);
+          input.checked = toggle.get(cfg);
+        };
         sync();
         input.addEventListener('change', () => this.applyToggle(group.scope, toggle, input.checked));
         this.refreshers.push(sync);
         row.append(input, el('span', 'toggle-label', toggle.label));
-        const info = toggle.info ? this.buildInfo(toggle.info) : null;
         if (info) row.appendChild(info.btn);
         details.appendChild(row);
         if (info) details.appendChild(info.panel);
@@ -643,7 +785,9 @@ export class DnsControlPanel {
         input.step = String(knob.step);
         const fmt = knob.format ?? ((v: number) => String(Math.round(v * 100) / 100));
         const sync = () => {
-          const v = knob.get(this.cfgFor(group.scope));
+          const cfg = this.cfgFor(group.scope);
+          row.classList.toggle('hidden', knob.when ? !knob.when(cfg) : false);
+          const v = knob.get(cfg);
           input.value = String(v);
           valueEl.textContent = fmt(v);
         };
@@ -696,6 +840,43 @@ export class DnsControlPanel {
     sync();
     this.refreshers.push(sync);
     row.appendChild(seg);
+    return row;
+  }
+
+  private buildChoice(scope: KnobScope, choice: ChoiceDef): HTMLElement {
+    const row = el('div', 'knob-row');
+    const top = el('div', 'knob-top');
+    top.appendChild(el('div', 'knob-label', choice.label));
+    const info = choice.info ? this.buildInfo(choice.info) : null;
+    if (info) {
+      const meta = el('div', 'knob-meta');
+      meta.appendChild(info.btn);
+      top.appendChild(meta);
+    }
+    row.appendChild(top);
+    const seg = el('div', 'shape-seg');
+    const btns: HTMLButtonElement[] = [];
+    const sync = () => {
+      const cfg = this.cfgFor(scope);
+      row.classList.toggle('hidden', choice.when ? !choice.when(cfg) : false);
+      const cur = choice.get(cfg);
+      btns.forEach((b) => b.classList.toggle('active', b.dataset.value === cur));
+    };
+    for (const option of choice.options) {
+      const b = el('button', 'shape-btn', option.label) as HTMLButtonElement;
+      b.dataset.value = option.value;
+      b.addEventListener('click', () => {
+        this.applyChoice(scope, choice, option.value);
+        // Other rows in the group belong to one choice or another.
+        this.refreshKnobs();
+      });
+      btns.push(b);
+      seg.appendChild(b);
+    }
+    sync();
+    this.refreshers.push(sync);
+    row.appendChild(seg);
+    if (info) row.appendChild(info.panel);
     return row;
   }
 
@@ -762,6 +943,19 @@ export class DnsControlPanel {
       const idx = Math.min(this.activePane, sims.length - 1);
       toggle.set(sims[idx].cfg, v);
       this.hooks.configChanged('plain', idx);
+    }
+    this.markCustom(scope);
+  }
+
+  private applyChoice(scope: KnobScope, choice: ChoiceDef, v: string): void {
+    const sims = this.hooks.getSims();
+    if (scope === 'global') {
+      for (const sim of sims) choice.set(sim.cfg, v);
+      this.hooks.configChanged(choice.kind ?? 'plain', 'all');
+    } else {
+      const idx = Math.min(this.activePane, sims.length - 1);
+      choice.set(sims[idx].cfg, v);
+      this.hooks.configChanged(choice.kind ?? 'plain', idx);
     }
     this.markCustom(scope);
   }

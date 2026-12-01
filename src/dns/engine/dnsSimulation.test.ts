@@ -6,6 +6,9 @@
  *   - playback determinism: the same seed gives the same availability trace
  *     regardless of how coarsely step() advances time (it must, since the model
  *     is integrated analytically between events).
+ * The delivery tests pin the third: a partial answer only costs capacity once
+ * clients share it — through an intermediary's cache, a load balancer's pool, or
+ * a fixed record order in front of truncating clients.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -42,6 +45,25 @@ function availBetween(sim: DnsSimulation, fromMs: number, toMs: number): number 
     s += b.served;
   }
   return o > 0 ? s / o : 1;
+}
+
+/** A delivery scenario's config, optionally tuned. */
+function deliverySim(id: string, mutate?: (c: DnsSimulationConfig) => void): DnsSimulation {
+  const cfg = cloneDnsConfig(dnsPresetById(id).config);
+  if (mutate) mutate(cfg);
+  return new DnsSimulation(cfg);
+}
+
+/** Servers taking traffic, sampled at each closed bucket in [fromMs, toMs). */
+function inUseBetween(sim: DnsSimulation, fromMs: number, toMs: number): number[] {
+  return sim.metrics.buckets.filter((b) => b.time >= fromMs && b.time < toMs).map((b) => b.inUseCount);
+}
+
+const mean = (xs: number[]) => xs.reduce((a, x) => a + x, 0) / Math.max(1, xs.length);
+
+/** Mean load of the healthy servers matching `pick`. */
+function meanLoad(sim: DnsSimulation, pick: (s: ReturnType<DnsSimulation['serverViews']>[number]) => boolean): number {
+  return mean(sim.serverViews().filter((s) => s.state === 'healthy' && pick(s)).map((s) => s.load));
 }
 
 /** Stale-hit volume (requests to dead IPs) over [fromMs, toMs). */
@@ -166,6 +188,199 @@ describe('EKS / CoreDNS shared cache', () => {
     const eksScar = staleBetween(eks, 120_000, 180_000);
     const directScar = staleBetween(direct, 120_000, 180_000);
     expect(directScar).toBeGreaterThan(eksScar * 5);
+  });
+});
+
+describe('delivery: a partial answer costs capacity only when clients share it', () => {
+  it('per-client subsets still use the whole fleet', () => {
+    // 20 of 50 per answer, but every cohort draws its own 20.
+    const sim = deliverySim('subset');
+    run(sim, 300_000);
+    expect(Math.min(...inUseBetween(sim, 60_000, 300_000))).toBeGreaterThanOrEqual(48);
+    expect(availBetween(sim, 60_000, 300_000)).toBeGreaterThan(0.99);
+  });
+
+  it('a caching intermediary pins every client to the one answer it holds', () => {
+    // Same fleet, same 20-of-50 answers — but one answer replayed to everybody.
+    const cached = deliverySim('intermediary-cache');
+    const direct = deliverySim('subset');
+    run(cached, 300_000);
+    run(direct, 300_000);
+    // Between refreshes exactly the cached 20 carry traffic; 30 servers idle.
+    const inUse = inUseBetween(cached, 60_000, 300_000);
+    expect(mean(inUse)).toBeLessThan(22);
+    expect(Math.min(...inUse)).toBe(20);
+    // 18k offered onto 20 × 600 = 12k of capacity: about a third is lost,
+    // on a fleet that could serve it all.
+    const a = availBetween(cached, 60_000, 300_000);
+    expect(a).toBeLessThan(0.75);
+    expect(a).toBeGreaterThan(0.6);
+    expect(availBetween(direct, 60_000, 300_000)).toBeGreaterThan(a + 0.2);
+  });
+
+  it('the intermediary goes back to the source only when its cache expires', () => {
+    const sim = deliverySim('intermediary-cache');
+    const answers = new Set<string>();
+    let refreshes = 0;
+    let last = sim.dnsView().delivery.lastRefreshAt;
+    for (let t = 0; t < 300; t++) {
+      run(sim, 1000);
+      const v = sim.dnsView().delivery;
+      expect(v.cachedAnswer.length).toBe(20);
+      answers.add(v.cachedAnswer.join(','));
+      if (v.lastRefreshAt !== last) {
+        // Never sooner than the cache duration after the previous trip.
+        expect(v.lastRefreshAt - last).toBeGreaterThanOrEqual(60_000);
+        last = v.lastRefreshAt;
+        refreshes++;
+      }
+    }
+    // 300s of a 60s cache: four or so trips, each bringing a different 20.
+    expect(refreshes).toBeGreaterThanOrEqual(3);
+    expect(refreshes).toBeLessThanOrEqual(5);
+    expect(answers.size).toBe(refreshes + 1);
+  });
+
+  it('caching the whole record set is harmless — the subset is what bites', () => {
+    const sim = deliverySim('intermediary-cache', (c) => {
+      c.delivery.answerSize = 0;
+    });
+    run(sim, 300_000);
+    expect(Math.min(...inUseBetween(sim, 60_000, 300_000))).toBe(50);
+    expect(availBetween(sim, 60_000, 300_000)).toBeGreaterThan(0.99);
+  });
+
+  it('answers carrying the full zone TTL let clients straddle two cached answers', () => {
+    const lockstep = deliverySim('intermediary-cache');
+    const drifting = deliverySim('intermediary-cache', (c) => {
+      c.delivery.passRemainingTtl = false;
+    });
+    run(lockstep, 300_000);
+    run(drifting, 300_000);
+    // Clients on their own TTL clocks hold the previous answer while others
+    // already hold the next, so more servers are in use at once.
+    expect(mean(inUseBetween(drifting, 60_000, 300_000))).toBeGreaterThan(mean(inUseBetween(lockstep, 60_000, 300_000)) + 5);
+  });
+});
+
+describe('delivery: load-balancer pools', () => {
+  it('splits the fleet into pools of the answer size', () => {
+    const sim = deliverySim('lb-pools');
+    const pools = sim.dnsView().delivery.pools;
+    expect(pools.map((p) => p.size)).toEqual([20, 20, 10]);
+    expect(pools.every((p) => p.answering)).toBe(true);
+  });
+
+  it('random steering weights pools equally, so the small pool runs hottest', () => {
+    const sim = deliverySim('lb-pools');
+    run(sim, 300_000);
+    // A third of the traffic onto a fifth of the servers.
+    const small = meanLoad(sim, (s) => s.pool === 2);
+    const large = meanLoad(sim, (s) => s.pool !== 2);
+    expect(small).toBeGreaterThan(large * 1.4);
+  });
+
+  it('failover steering sends everything to the first pool and leaves the rest on standby', () => {
+    const sim = deliverySim('lb-pools', (c) => {
+      c.delivery.steering = 'failover';
+    });
+    run(sim, 300_000);
+    expect(sim.dnsView().delivery.pools.map((p) => p.answering)).toEqual([true, false, false]);
+    expect(Math.max(...inUseBetween(sim, 60_000, 300_000))).toBe(20);
+    expect(meanLoad(sim, (s) => s.pool !== 0)).toBe(0);
+    expect(availBetween(sim, 60_000, 300_000)).toBeLessThan(0.75);
+  });
+
+  it('failover moves to the next pool once the first has no healthy endpoint', () => {
+    // Two pools of two. Scaling in by two retires the two oldest servers —
+    // exactly the first pool — so the load balancer has to move on.
+    const sim = deliverySim('lb-pools', (c) => {
+      c.delivery.steering = 'failover';
+      c.delivery.answerSize = 2;
+      c.servers.count = 4;
+      c.servers.capacityPerSec = 30_000;
+      c.scaling.autoScaleEnabled = false;
+      c.scaling.minServers = 1;
+    });
+    run(sim, 30_000);
+    expect(sim.dnsView().delivery.pools.map((p) => p.answering)).toEqual([true, false]);
+    const standby = sim.serverViews().filter((s) => s.pool === 1);
+    expect(standby.every((s) => s.assignedRate === 0)).toBe(true);
+
+    sim.cfg.servers.count = 2;
+    sim.applyStructure();
+    run(sim, 150_000); // a Lambda run to pull the retired endpoints, then TTLs to move clients
+    const answering = sim.dnsView().delivery.pools.filter((p) => p.answering).map((p) => p.index);
+    expect(answering).toEqual([1]);
+    expect(sim.metrics.events.some((e) => e.message.includes('answering from pool 2'))).toBe(true);
+    const inService = sim.serverViews().filter((s) => s.assignedRate > 0);
+    expect(inService.map((s) => s.id).sort()).toEqual(standby.map((s) => s.id).sort());
+    expect(availBetween(sim, 150_000, 180_000)).toBeGreaterThan(0.99);
+  });
+
+  it('a new pool size regroups the fleet live', () => {
+    const sim = deliverySim('lb-pools');
+    run(sim, 10_000);
+    sim.cfg.delivery.answerSize = 25;
+    sim.applyStructure();
+    expect(sim.dnsView().delivery.pools.map((p) => p.size)).toEqual([25, 25]);
+  });
+});
+
+describe('delivery: truncated (non-EDNS) clients', () => {
+  /** Mean load of the 20 busiest servers over the mean of the other 30. */
+  function skew(sim: DnsSimulation): number {
+    const loads = sim
+      .serverViews()
+      .map((s) => s.load)
+      .sort((a, b) => a - b);
+    return mean(loads.slice(-20)) / mean(loads.slice(0, 30));
+  }
+
+  it('keep only the head of the answer', () => {
+    const sim = deliverySim('truncated');
+    run(sim, 30_000);
+    const cohorts = sim.clientViews();
+    const truncated = cohorts.filter((c) => c.nonEdns);
+    expect(truncated.length).toBeGreaterThan(0);
+    expect(truncated.length).toBeLessThan(cohorts.length);
+    for (const c of cohorts) expect(c.cachedSet.length).toBe(c.nonEdns ? 20 : 50);
+  });
+
+  it('a fixed record order aims every truncated client at the same servers', () => {
+    const fixed = deliverySim('truncated');
+    const shuffled = deliverySim('truncated', (c) => {
+      c.delivery.shuffleOrder = true;
+    });
+    run(fixed, 300_000);
+    run(shuffled, 300_000);
+    // Fixed order: the 20 at the head carry the truncated half on top of their
+    // share of everyone else — around three times the load of the other 30.
+    expect(skew(fixed)).toBeGreaterThan(2.5);
+    // Shuffled per response, each truncated client keeps a different 20.
+    expect(skew(shuffled)).toBeLessThan(2);
+    const heads = new Set(fixed.clientViews().filter((c) => c.nonEdns).map((c) => [...c.cachedSet].sort((a, b) => a - b).join(',')));
+    expect(heads.size).toBe(1);
+  });
+
+  it('the non-EDNS fraction moves the same cohorts in and out, live', () => {
+    const sim = deliverySim('truncated');
+    const before = sim.clientViews().filter((c) => c.nonEdns).map((c) => c.id);
+    sim.cfg.clients.nonEdnsFraction = 1;
+    expect(sim.clientViews().every((c) => c.nonEdns)).toBe(true);
+    sim.cfg.clients.nonEdnsFraction = 0.5;
+    expect(sim.clientViews().filter((c) => c.nonEdns).map((c) => c.id)).toEqual(before);
+  });
+});
+
+describe('delivery leaves the default model untouched', () => {
+  it('every client still gets every advertised record', () => {
+    const sim = newSim();
+    run(sim, 120_000);
+    const v = sim.dnsView();
+    expect(v.delivery.active).toBe(false);
+    for (const c of sim.clientViews()) if (!c.pinned) expect(c.cachedSet.length).toBe(v.advertisedCount);
+    expect(v.inUseCount).toBe(v.servingCount);
   });
 });
 

@@ -42,6 +42,15 @@ export interface DnsClientConfig {
   /** CoreDNS cache duration for EKS cohorts (ms) — the `cache N` in the Corefile. */
   coreDnsCacheMs: number;
   /**
+   * Fraction of cohorts on a resolver path with no EDNS0 and no TCP retry — a
+   * 512-byte UDP answer is all they ever see. They keep only the first
+   * `truncatedAnswerSize` records of whatever answer they are handed, so which
+   * servers they reach is decided by the ORDER the answer arrives in.
+   */
+  nonEdnsFraction: number;
+  /** Records that fit in a truncated (512-byte UDP) answer. */
+  truncatedAnswerSize: number;
+  /**
    * When on, sustained shedding makes a cohort re-resolve DNS early, bypassing
    * its TTL (so it can pick up the fresh advertised set before expiry). Off by
    * default, so TTL governs recovery — the realistic, instructive case.
@@ -58,6 +67,56 @@ export interface DnsControlConfig {
   updateIntervalMs: number;
   /** Extra delay before a pushed record set takes effect (propagation, ms). */
   propagationMs: number;
+}
+
+/**
+ * Who answers a client's query, and with how much of the record set:
+ *
+ * direct — the authoritative zone answers every query itself, drawing a fresh
+ *          answer each time.
+ * cache  — an intermediary (a DNS provider or resolver tier in front of the
+ *          zone) asks the source once, then replays that one answer to every
+ *          client until its cache expires.
+ * pools  — a DNS load balancer groups the servers into fixed pools and answers
+ *          each query with the endpoints of one pool.
+ */
+export type DnsDeliveryMode = 'direct' | 'cache' | 'pools';
+
+/**
+ * How a DNS load balancer picks the pool for an answer: `failover` always
+ * answers from the first pool that has a healthy endpoint (the rest stand by);
+ * `random` picks a pool per query with equal weight per pool.
+ */
+export type PoolSteering = 'failover' | 'random';
+
+export interface DnsDeliveryConfig {
+  mode: DnsDeliveryMode;
+  /**
+   * Records carried in one answer; 0 = the whole record set. In direct and
+   * cache modes it is a random subset drawn by the source per query. In pools
+   * mode it is the pool size (the fleet splits into pools of this many).
+   */
+  answerSize: number;
+  /** cache: how long the intermediary replays one answer before re-asking the source (ms). */
+  cacheMs: number;
+  /**
+   * cache: whether clients are handed the answer's REMAINING lifetime as their
+   * TTL (a caching resolver) — so every client cache expires with the
+   * intermediary's and the whole population moves to the next answer together.
+   * Off: each answer carries the full zone TTL, so clients drift across on their
+   * own clocks and the old and new answers overlap.
+   */
+  passRemainingTtl: boolean;
+  /** pools: how the load balancer picks the pool for an answer. */
+  steering: PoolSteering;
+  /**
+   * Whether the server answering the client returns the records in a fresh
+   * random order on every response. Only truncated (non-EDNS) cohorts can tell:
+   * they keep the head of the list. Off, the order is whatever that server
+   * holds — record-set order from the zone, the order the intermediary cached,
+   * or pool order — so every truncated cohort keeps the same head.
+   */
+  shuffleOrder: boolean;
 }
 
 /**
@@ -139,6 +198,7 @@ export interface DnsSimulationConfig {
   slaTarget: number;
   clients: DnsClientConfig;
   dns: DnsControlConfig;
+  delivery: DnsDeliveryConfig;
   health: DnsHealthConfig;
   servers: DnsServerConfig;
   scaling: DnsScalingConfig;
@@ -191,6 +251,40 @@ export interface DnsServerView {
   bootProgress: number;
   /** Seconds until a booting server is serving (0 otherwise). */
   secondsUntilHealthy: number;
+  /** The load-balancer pool this server belongs to (meaningful in pools mode). */
+  pool: number;
+}
+
+/** One load-balancer pool, as the control box draws it. */
+export interface DnsPoolView {
+  index: number;
+  /** Live servers assigned to the pool. */
+  size: number;
+  /** Members currently advertised as healthy endpoints. */
+  advertised: number;
+  /** True when queries are being answered from this pool right now. */
+  answering: boolean;
+}
+
+/** The delivery tier between the record set and the clients. */
+export interface DnsDeliveryView {
+  mode: DnsDeliveryMode;
+  /**
+   * True when delivery departs from "every client gets every record": a subset
+   * per answer, an intermediary, pools, or truncated cohorts.
+   */
+  active: boolean;
+  /** Records per answer (0 = all). */
+  answerSize: number;
+  /** cache: the answer being replayed right now, in the order it is held. */
+  cachedAnswer: number[];
+  cacheMs: number;
+  msUntilRefresh: number;
+  /** Sim time of the intermediary's last trip to the source; negative = never. */
+  lastRefreshAt: number;
+  /** pools: every pool, lowest index first. */
+  pools: DnsPoolView[];
+  steering: PoolSteering;
 }
 
 export interface DnsControlView {
@@ -210,6 +304,11 @@ export interface DnsControlView {
   msUntilUpdate: number;
   ttlMs: number;
   updateIntervalMs: number;
+  /** Serving servers that clients are actually sending traffic to. */
+  inUseCount: number;
+  /** Servers able to serve right now (healthy or draining). */
+  servingCount: number;
+  delivery: DnsDeliveryView;
 }
 
 export interface DnsClientView {
@@ -221,6 +320,8 @@ export interface DnsClientView {
   pinned: boolean;
   /** 'eks' = a cluster behind a shared CoreDNS cache; 'direct' = ordinary client. */
   kind: 'direct' | 'eks';
+  /** No EDNS0 and no TCP retry: this cohort only keeps the head of each answer. */
+  nonEdns: boolean;
   /** Effective cache TTL this cohort resolves on (ms) — for the countdown label. */
   effectiveTtlMs: number;
   msUntilReResolve: number;
@@ -275,6 +376,8 @@ export interface DnsMetricsBucket {
   overloadedCount: number;
   drainingCount: number;
   downCount: number;
+  /** Serving servers that clients are actually sending traffic to. */
+  inUseCount: number;
   /** Capacity the fleet is paying for (non-down servers), req/s — the cost axis. */
   provisionedCapacity: number;
 }

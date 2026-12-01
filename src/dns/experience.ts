@@ -29,8 +29,8 @@ const COMPARE_HELP_HTML = `
     <ul>
       <li><b>Two sims, one clock.</b> SIM A (top) and SIM B (bottom) run in lockstep on the same virtual clock, each with its own board, charts, and totals.</li>
       <li><b>Shared offered load.</b> The Traffic knobs — shape, base/peak rate, and cohort count — apply to both sims, so they always see the same demand.</li>
-      <li><b>Per-sim tuning.</b> The Clients, DNS / Route 53, Health checks, Servers, and Autoscaling groups edit one sim at a time — pick it with the SIM A / SIM B tabs in the Tuning panel.</li>
-      <li><b>Scenarios.</b> A scenario sets that sim's DNS, health, server &amp; scaling tuning; only the offered load is shared. Compare e.g. Short vs Long TTL, or Reactive vs Headroom, under the same pulse.</li>
+      <li><b>Per-sim tuning.</b> The Clients, DNS / Route 53, DNS delivery, Health checks, Servers, and Autoscaling groups edit one sim at a time — pick it with the SIM A / SIM B tabs in the Tuning panel.</li>
+      <li><b>Scenarios.</b> A scenario sets that sim's DNS, delivery, health, server &amp; scaling tuning; only the offered load is shared. Compare e.g. Short vs Long TTL, Reactive vs Headroom, or Subset answers vs Caching intermediary, under the same load.</li>
       <li><b>◉ PULSE, ✕ KILL SERVER, and ＋ ADD SERVERS hit both sims at once</b> — the same event, two responses.</li>
     </ul>
     <button id="dns-help-dismiss" class="btn">GOT IT</button>
@@ -238,15 +238,16 @@ export class DnsExperience implements Experience {
   }
 
   /**
-   * Comparison-mode scenario: DNS / health / server / scaling tuning applies to
-   * the chosen pane; only the offered load (Traffic group + cohort count) is
-   * shared, keeping demand identical for a fair comparison.
+   * Comparison-mode scenario: DNS / delivery / health / server / scaling tuning
+   * applies to the chosen pane; only the offered load (Traffic group + cohort
+   * count) is shared, keeping demand identical for a fair comparison.
    */
   private applyScenario(pane: number, id: string): void {
     const preset = cloneDnsConfig(dnsPresetById(id).config);
     const cfgs = this.panes.map((p) => cloneDnsConfig(p.sim.cfg));
     if (!cfgs[pane]) return;
     cfgs[pane].dns = preset.dns;
+    cfgs[pane].delivery = preset.delivery;
     cfgs[pane].health = preset.health;
     cfgs[pane].servers = preset.servers;
     cfgs[pane].scaling = preset.scaling;

@@ -42,6 +42,7 @@ export interface DnsGauges {
   overloadedCount: number;
   drainingCount: number;
   downCount: number;
+  inUseCount: number;
   provisionedCapacity: number;
 }
 
@@ -119,6 +120,7 @@ export class DnsMetricsCollector {
       this.current.overloadedCount = g.overloadedCount;
       this.current.drainingCount = g.drainingCount;
       this.current.downCount = g.downCount;
+      this.current.inUseCount = g.inUseCount;
       this.current.provisionedCapacity = g.provisionedCapacity;
       this.buckets.push(this.current);
       if (this.buckets.length > MAX_BUCKETS) this.buckets.shift();
@@ -194,6 +196,7 @@ export class DnsMetricsCollector {
       overloadedCount: 0,
       drainingCount: 0,
       downCount: 0,
+      inUseCount: 0,
       provisionedCapacity: 0,
     };
   }

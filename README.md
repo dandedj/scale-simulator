@@ -9,7 +9,9 @@ switched with the **☰** nav in the header:
 - **DNS Distribution** — DNS-based load distribution across many RTB Fabric
   servers: Route53 advertising healthy IPs, clients caching resolutions for the
   TTL, overloaded servers shedding with RSTs, and the lag between the fast (RST)
-  and slow (health + DNS + boot) control loops. See
+  and slow (health + DNS + boot) control loops — plus what happens to the
+  spread when answers are partial or shared (a caching intermediary, a DNS load
+  balancer's pools, truncated clients). See
   [DNS load distribution](#dns-load-distribution) below.
 - **Outbound Pools** — connection cardinality from RTB Fabric workers and links
   to customer responder/Envoy systems: Hyper's on-demand HTTP/1 behavior, idle
@@ -490,6 +492,42 @@ clients), while a whole cluster moving as one makes the stale blast radius
 lumpier. The **? LEGEND** and **◈ SYSTEM** dialogs spell out every encoding and
 the full list of modeling assumptions.
 
+### Answer delivery
+
+By default every client gets every advertised record. The **DNS delivery
+(intermediary)** group models what happens when that stops being true — when an
+answer carries only some of the records (say 20 of 50), and when something sits
+between the zone and the clients:
+
+- **IPs per answer** — the source returns a random subset per query instead of
+  the whole record set.
+- **Answers come from** — who answers the client. *Zone*: Route53 answers each
+  query itself, a fresh draw every time. *Cache*: an intermediary (a DNS
+  provider or resolver tier in front of the zone) asks the source once and
+  replays that one answer to every client until its cache expires, returning to
+  the source only then. *LB pools*: a DNS load balancer groups the servers into
+  pools of that size and answers each query with one pool, steered by failover
+  order or at random.
+- **Non-EDNS clients** (Clients group, marked ✂) — cohorts with no EDNS0 and no
+  TCP retry keep only the head of an answer too big for 512 bytes, so the
+  *order* records arrive in decides which servers they reach.
+
+The rule that falls out: **a partial answer costs nothing while every client
+draws its own, and costs capacity the moment clients share one.** Per-client
+draws of 20 from 50 still use all 50 servers. One cached draw of 20 puts the
+whole population on 20 servers — they run past capacity while 30 sit idle, on a
+fleet that is 60% utilized on paper (so utilization-based autoscaling never
+fires) — and when the cache expires everyone jumps to the next 20. A load
+balancer pool is the same shape with fixed membership: failover steering uses
+one pool's capacity at a time, and random steering weights pools equally, so a
+smaller pool runs hotter. The fast RST loop cannot help with any of it: a client
+can only re-pick among the IPs it was handed.
+
+When delivery is in play the control box grows a second strip under the record
+set showing which records clients are actually handed, servers no client is
+aiming at are drawn as **idle**, and the **SERVER IPs** chart plots how many
+servers are in use against how many are healthy.
+
 ### Primary metric
 
 **Availability = served ÷ offered**, shown as a time series (the dip and its
@@ -518,10 +556,29 @@ Each shares one offered-load shape so the difference is isolated; drive an event
   IP in ~30s (CoreDNS caps the TTL) while direct and pinned clients stay stuck
   for the full 5 minutes.
 
+The four delivery scenarios share a 50-server fleet with the same total capacity
+as the baseline's 20 (so "20 of 50" is literal and utilization is still ~60%),
+and need no event — the answer decides the spread from the first second:
+
+- **Subset answers (20 of 50)** — every client draws its own 20; all 50 servers
+  stay in use. The control for the other three.
+- **Caching intermediary (60 s)** — one 20-of-50 answer replayed to everyone:
+  20 servers overloaded, 30 idle, the hot set re-drawn every 60s. Run it beside
+  Subset answers in comparison mode.
+- **DNS load balancer pools** — pools of 20 / 20 / 10 with random steering: the
+  10-server pool draws a third of the traffic. Switch steering to failover and
+  pool 1 takes everything.
+- **Truncated / non-EDNS clients** — half the clients keep only the first 20
+  records of a cached answer that reaches everyone in the same order; those 20
+  servers carry three times the load of the rest until shuffling is turned on.
+
 `npm test` covers the DNS engine too (`src/dns/engine/dnsSimulation.test.ts`):
 the timescale-separation invariant (a dead server's scar is bounded by TTL, not
 fixed by the fast loop), playback-speed determinism (identical availability at
-any step granularity), and that each scenario still demonstrates its lesson.
+any step granularity), the delivery rule (per-client subsets use the whole
+fleet, a shared cached subset pins everyone to it, pools steer and fail over,
+a fixed record order aims truncated clients at the same servers), and that each
+scenario still demonstrates its lesson.
 
 ### Grounding (DNS specifics)
 
@@ -533,6 +590,34 @@ any step granularity), and that each scenario still demonstrates its lesson.
   clients that hold a resolution far past the authoritative TTL.
 - Autoscaling lead time dominated by instance boot + warm-up, far longer than a
   short traffic surge — the reactive-vs-headroom trade.
+- Subset answers: Route53 simple routing returns all values in random order;
+  multivalue-answer routing returns up to eight healthy records, different ones
+  to different resolvers
+  ([simple](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy-simple.html),
+  [multivalue](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/routing-policy-multivalue.html)).
+- Caching intermediary: a cache hands downstream clients the *remaining* TTL
+  (RFC 1035 §6.1.3 — cached TTLs "count down"), which is what synchronizes every
+  client behind it. An authoritative-side intermediary may hand out a full TTL
+  instead, hence the **Clients get remaining TTL** toggle.
+- DNS load balancer pools follow Cloudflare's DNS-only load balancing: answers
+  carry the addresses of every healthy endpoint in the selected pool (equal
+  weights), with a 30s TTL; steering defaults to failover in pool order, and
+  random steering splits traffic equally between pools; plans below Enterprise
+  cap endpoints at 20
+  ([reference architecture](https://developers.cloudflare.com/reference-architecture/architectures/load-balancing/),
+  [steering](https://developers.cloudflare.com/load-balancing/understand-basics/traffic-steering/steering-policies/standard-options/),
+  [limits](https://developers.cloudflare.com/load-balancing/reference/limitations/)).
+- Truncation: without EDNS0 a UDP response is limited to 512 bytes (RFC 1035
+  §4.2.1) — about 20–29 A records — and the client is expected to retry over
+  TCP. Not all do: musl libc used the partial answer until 1.2.4, and
+  Cloudflare's load-balancer health monitors resolve hostnames over UDP with no
+  TCP fallback, failing on answers of "typically 20 or more" A records
+  ([Route53 behavior](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/DNSBehavior.html),
+  [musl](https://wiki.musl-libc.org/functional-differences-from-glibc.html),
+  [Cloudflare error codes](https://developers.cloudflare.com/load-balancing/troubleshooting/common-error-codes/)).
+  Most resolvers rotate record order per response (BIND cyclic, Unbound
+  `rrset-roundrobin`, CoreDNS `loadbalance`), which is what **Shuffle record
+  order** models and why turning it off is the risky case.
 
 ## Outbound responder pools
 

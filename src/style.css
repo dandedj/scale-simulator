@@ -2113,7 +2113,9 @@ input[type='range']::-moz-range-thumb {
 }
 
 /* Rows a control group hides when they don't apply to the selected policy. */
-.knob-row.hidden {
+.knob-row.hidden,
+.toggle-row.hidden,
+.setting-info.hidden {
   display: none;
 }
 

@@ -3,7 +3,8 @@
  * (render/stripChart.ts), with chart definitions over the DNS metrics buckets.
  * Together they tell the distribution story: availability dips → offered passes
  * advertised capacity → servers boot in → the advertised set grows → caches
- * re-resolve → availability recovers (lagged by boot + DNS + TTL).
+ * re-resolve → availability recovers (lagged by boot + DNS + TTL). SERVER IPs
+ * adds the delivery story: how many of the healthy servers clients actually use.
  */
 
 import { drawChart, type StripChartDef } from '../../render/stripChart';
@@ -63,8 +64,11 @@ const CHARTS: ChartDef[] = [
     yMax: (_sim, dataMax) => Math.max(dataMax * 1.1, 130),
   },
   {
-    title: 'ADVERTISED vs HEALTHY IPs',
+    // The gap between healthy and in use is capacity no client is aiming at —
+    // what a shared partial answer or a standby pool leaves on the table.
+    title: 'SERVER IPs',
     series: [
+      { label: 'in use', color: SEMANTIC.shed, fill: true, value: (b) => b.inUseCount },
       { label: 'advertised', color: SEMANTIC.success, value: (b) => b.advertisedHealthyCount },
       { label: 'healthy', color: SEMANTIC.inFlight, value: (b) => b.healthyCount },
     ],
