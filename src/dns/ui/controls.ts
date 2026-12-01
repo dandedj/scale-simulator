@@ -58,6 +58,13 @@ interface KnobDef {
   format?(v: number): string;
   /** Shown only while this holds — a setting that belongs to one delivery mode. */
   when?(c: DnsSimulationConfig): boolean;
+  /** Its setter can move another setting too, so the other rows are re-read after it. */
+  linked?: boolean;
+  /**
+   * The value as shown while a run is live, when the setting alone does not say
+   * what the sim is doing — refreshed every frame.
+   */
+  readout?(v: number, sim: DnsSimulation): string;
   info?: SettingInfo;
 }
 
@@ -284,7 +291,7 @@ const GROUPS: GroupDef[] = [
     ],
     knobs: [
       {
-        label: 'IPs per answer', min: 0, max: 50, step: 1, get: (c) => c.delivery.answerSize, set: (c, v) => (c.delivery.answerSize = v), format: (v) => (v === 0 ? 'all' : `${v} IPs`),
+        label: 'IPs per answer', min: 0, max: 200, step: 1, get: (c) => c.delivery.answerSize, set: (c, v) => (c.delivery.answerSize = v), format: (v) => (v === 0 ? 'all' : `${v} IPs`),
         info: {
           what: 'How many of the advertised records one answer carries — e.g. 20 of 50. “All” returns the whole record set.',
           how: 'The source draws a random subset of this size for each query it answers (Route 53 multivalue answers do this with 8). For a cache or a load balancer that is one draw per trip to the source — so this is also the size of the cached answer, or of the load balancer’s pool.',
@@ -356,11 +363,18 @@ const GROUPS: GroupDef[] = [
     scope: 'sim',
     knobs: [
       {
-        label: 'Server count', min: 1, max: 50, step: 1, kind: 'structure', get: (c) => c.servers.count, set: (c, v) => (c.servers.count = v),
+        label: 'Server count', min: 1, max: 200, step: 1, kind: 'structure', linked: true, get: (c) => c.servers.count,
+        set: (c, v) => {
+          c.servers.count = v;
+          // A baseline above the ceiling would leave no room to add or scale out.
+          if (c.scaling.maxServers < v) c.scaling.maxServers = v;
+        },
+        // The fleet can be bigger than its baseline: say so rather than show one number.
+        readout: (v, sim) => (sim.liveCount() === v ? String(v) : `${v} · ${sim.liveCount()} live`),
         info: {
-          what: 'Baseline number of RTB Fabric servers.',
-          how: 'Total fleet capacity = count × per-server capacity. autoReplace and autoscale maintain/grow it.',
-          expect: 'Raising it adds headroom (and cost); lowering it tightens utilization toward the shed/overload knee.',
+          what: 'Baseline number of RTB Fabric servers — the size the fleet is set to when you move it.',
+          how: 'Total fleet capacity = count × per-server capacity. Moving it launches or drains servers to match. After that, auto-replace holds the fleet at this size, while reactive autoscale and ＋ ADD SERVERS grow it past it — and nothing scales it back in. When the fleet differs from the baseline the readout shows both (“16 · 40 live”). Raising it past Max servers lifts that ceiling with it.',
+          expect: 'Raising it adds headroom (and cost); lowering it tightens utilization toward the shed/overload knee — and with reactive autoscale on, a baseline too small for the load is grown straight back.',
         },
       },
       {
@@ -452,7 +466,7 @@ const GROUPS: GroupDef[] = [
         },
       },
       {
-        label: 'Max servers', min: 1, max: 80, step: 1, kind: 'plain', get: (c) => c.scaling.maxServers, set: (c, v) => (c.scaling.maxServers = v),
+        label: 'Max servers', min: 1, max: 300, step: 1, kind: 'plain', get: (c) => c.scaling.maxServers, set: (c, v) => (c.scaling.maxServers = v),
         info: {
           what: 'Ceiling on fleet size from autoscaling + manual adds.',
           how: 'Scale-out and the add-servers action stop here.',
@@ -539,7 +553,12 @@ export function describeDnsOptions(): OptionDoc[] {
 }
 
 export class DnsControlPanel {
+  /** Re-read each control's value (and visibility) from the config. */
   private refreshers: Array<() => void> = [];
+  /** Unfold the groups a freshly loaded configuration points at. */
+  private openers: Array<() => void> = [];
+  /** Values that depend on the running sim, re-read every frame. */
+  private readouts: Array<() => void> = [];
   private logList!: HTMLElement;
   private totalsEl!: HTMLElement;
   private lastTotalsHtml = '';
@@ -745,8 +764,9 @@ export class DnsControlPanel {
       if (group.name === 'Traffic') details.appendChild(this.buildShapeSelector());
       const openWhen = group.openWhen;
       if (openWhen) {
-        // Only ever unfolds: a group the user opened stays open.
-        this.refreshers.push(() => {
+        // Only ever unfolds, and only for a configuration that was just loaded:
+        // a group the user opened stays open, one they closed stays closed.
+        this.openers.push(() => {
           if (openWhen(this.cfgFor(group.scope))) details.open = true;
         });
       }
@@ -795,8 +815,18 @@ export class DnsControlPanel {
         input.addEventListener('input', () => {
           this.applyKnob(group.scope, knob, parseFloat(input.value));
           valueEl.textContent = fmt(knob.get(this.cfgFor(group.scope)));
+          if (knob.linked) this.syncKnobs();
         });
         this.refreshers.push(sync);
+        const readout = knob.readout;
+        if (readout) {
+          this.readouts.push(() => {
+            const sims = this.hooks.getSims();
+            const sim = sims[group.scope === 'sim' ? Math.min(this.activePane, sims.length - 1) : 0];
+            const text = readout(knob.get(sim.cfg), sim);
+            if (valueEl.textContent !== text) valueEl.textContent = text;
+          });
+        }
         const top = el('div', 'knob-top');
         top.appendChild(labelEl);
         const meta = el('div', 'knob-meta');
@@ -868,7 +898,7 @@ export class DnsControlPanel {
       b.addEventListener('click', () => {
         this.applyChoice(scope, choice, option.value);
         // Other rows in the group belong to one choice or another.
-        this.refreshKnobs();
+        this.syncKnobs();
       });
       btns.push(b);
       seg.appendChild(b);
@@ -973,7 +1003,14 @@ export class DnsControlPanel {
     }
   }
 
+  /** A configuration was loaded or the edited pane changed: re-read everything. */
   refreshKnobs(): void {
+    this.syncKnobs();
+    for (const open of this.openers) open();
+  }
+
+  /** Re-read every control from the config, leaving the groups folded as they are. */
+  private syncKnobs(): void {
     for (const r of this.refreshers) r();
   }
 
@@ -1013,6 +1050,7 @@ export class DnsControlPanel {
       this.pauseBtn.textContent = glyph;
       this.pauseBtn.classList.toggle('active', this.hooks.isPaused());
     }
+    for (const readout of this.readouts) readout();
     const sims = this.hooks.getSims();
     const compare = sims.length > 1;
     const html = compare ? totalsHtmlCompare(sims) : totalsHtmlSingle(sims[0]);

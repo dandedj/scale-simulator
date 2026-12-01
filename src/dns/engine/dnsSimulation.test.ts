@@ -647,6 +647,104 @@ describe('playback determinism with connection pools', () => {
   });
 });
 
+describe('changing the baseline fleet size', () => {
+  const states = (sim: DnsSimulation) => {
+    const v = sim.serverViews();
+    const n = (state: string) => v.filter((s) => s.state === state).length;
+    return { healthy: n('healthy'), booting: n('booting'), draining: n('draining') };
+  };
+  const fixedFleet = (c: DnsSimulationConfig) => {
+    c.scaling.autoScaleEnabled = false;
+  };
+
+  it('dragged down a step at a time, drains only the difference', () => {
+    // Each step of a slider drag is its own change; servers already draining
+    // must not be counted again, or the whole fleet goes with them.
+    const sim = newSim(fixedFleet); // 20 servers
+    run(sim, 10_000);
+    for (let n = 19; n >= 8; n--) {
+      sim.cfg.servers.count = n;
+      sim.applyStructure();
+    }
+    expect(states(sim)).toEqual({ healthy: 8, booting: 0, draining: 12 });
+    run(sim, 120_000); // the drains finish; nothing is replaced past the new baseline
+    expect(states(sim)).toEqual({ healthy: 8, booting: 0, draining: 0 });
+    expect(sim.liveCount()).toBe(8);
+  });
+
+  it('raised while servers are still draining, lands on the new size', () => {
+    const sim = newSim(fixedFleet);
+    run(sim, 10_000);
+    sim.cfg.servers.count = 10;
+    sim.applyStructure(); // 10 draining
+    sim.cfg.servers.count = 14;
+    sim.applyStructure(); // back up before they are gone
+    expect(states(sim)).toEqual({ healthy: 10, booting: 4, draining: 10 });
+    run(sim, 600_000);
+    expect(states(sim)).toEqual({ healthy: 14, booting: 0, draining: 0 });
+  });
+
+  it('is only a baseline: autoscale grows the fleet past it and does not scale back in', () => {
+    // 8 servers cannot carry the load, so reactive autoscale adds to them …
+    const sim = newSim((c) => {
+      c.servers.bootMs = 30_000;
+      c.servers.warmupMs = 0;
+    });
+    run(sim, 10_000);
+    sim.cfg.servers.count = 8;
+    sim.applyStructure();
+    run(sim, 900_000);
+    const grown = sim.liveCount();
+    expect(sim.cfg.servers.count).toBe(8);
+    expect(grown).toBeGreaterThan(8);
+    // … and the extra servers stay when the load that called for them is gone.
+    sim.cfg.traffic.baseRatePerSec = 2000;
+    sim.applyTraffic();
+    run(sim, 900_000);
+    expect(sim.liveCount()).toBe(grown);
+  });
+});
+
+describe('large fleets', () => {
+  it('a fleet well past 50 servers runs, and the delivery rule still holds', () => {
+    // 150 smaller servers carrying the baseline's 30k, 20 IPs per answer.
+    const tune = (c: DnsSimulationConfig) => {
+      c.servers.count = 150;
+      c.servers.capacityPerSec = 200;
+      c.scaling.minServers = 150;
+      c.scaling.maxServers = 200;
+      c.clients.cohorts = 60;
+    };
+    const perClient = dnsOnlySim('subset', tune);
+    const shared = dnsOnlySim('intermediary-cache', tune);
+    run(perClient, 300_000);
+    run(shared, 300_000);
+    expect(perClient.serverViews().length).toBe(150);
+    // 60 cohorts drawing 20 of 150 each cover nearly the whole fleet …
+    expect(mean(inUseBetween(perClient, 60_000, 300_000))).toBeGreaterThan(140);
+    // … one shared draw still names just 20 of them: 4k of capacity for 18k offered.
+    expect(Math.min(...inUseBetween(shared, 60_000, 300_000))).toBe(20);
+    expect(availBetween(shared, 60_000, 300_000)).toBeLessThan(0.3);
+    const v = shared.dnsView();
+    expect(v.deployedCapacity).toBeGreaterThan(v.reachableCapacity * 5);
+  });
+
+  it('scales out and takes manual adds above 50', () => {
+    const sim = newSim((c) => {
+      c.servers.count = 120;
+      c.servers.capacityPerSec = 250;
+      c.servers.bootMs = 30_000;
+      c.scaling.autoScaleEnabled = false;
+      c.scaling.maxServers = 200;
+    });
+    run(sim, 5000);
+    sim.addServers(10);
+    run(sim, 200_000);
+    expect(sim.serverViews().filter((s) => s.state === 'healthy').length).toBe(130);
+    expect(sim.dnsView().advertisedCount).toBe(130);
+  });
+});
+
 describe('presets', () => {
   it('every preset runs without producing NaN or negative flows', () => {
     for (const p of DNS_PRESETS) {

@@ -228,9 +228,8 @@ export class DnsRenderer {
     const labelW = d.active ? STRIP_LABEL_W : 0;
     const stripX = x + 12 + labelW;
     const stripW = w - 24 - labelW;
-    const cellGap = 2;
     const cells = Math.max(1, servers.length);
-    const cw = Math.max(3, Math.min(16, (stripW - (cells - 1) * cellGap) / cells));
+    const { cw, cellGap } = stripCells(stripW, cells);
     const rowGap = d.active ? 4 : 0;
     const rowH = d.active ? (bandH - rowGap) / 2 : bandH;
 
@@ -842,7 +841,9 @@ export class DnsRenderer {
     ctx.font = '500 11px "IBM Plex Mono", monospace';
     let tw = 0;
     for (const l of lines) tw = Math.max(tw, ctx.measureText(l.text).width);
-    const dotsRows = Math.ceil(c.pooled.length / 16);
+    // A big pool gets wider rows of dots rather than a taller tooltip.
+    const dotsPerRow = Math.max(16, Math.ceil(c.pooled.length / 6));
+    const dotsRows = Math.ceil(c.pooled.length / dotsPerRow);
     const padX = 10;
     const lineH = 15;
     const boxW = Math.min(this.cssW - 16, Math.max(190, tw + 2 * padX));
@@ -872,6 +873,8 @@ export class DnsRenderer {
     // Pool dots: one per pooled IP, colored by the target server's health;
     // dimmer when the IP is only held over from an older answer.
     ty += 2;
+    const pitch = Math.min(9, (boxW - 2 * padX) / dotsPerRow);
+    const dotR = Math.min(2.4, pitch * 0.4);
     let dx = bx + padX;
     let col = 0;
     for (const ip of c.pooled) {
@@ -880,10 +883,10 @@ export class DnsRenderer {
       const tone = isDead ? SEMANTIC.error : st === 'healthy' ? SEMANTIC.success : DRAIN_COLOR;
       ctx.fillStyle = ip.inAnswer ? tone : withAlpha(tone, 0.4);
       ctx.beginPath();
-      ctx.arc(dx + 3, ty, 2.4, 0, Math.PI * 2);
+      ctx.arc(dx + 3, ty, dotR, 0, Math.PI * 2);
       ctx.fill();
-      dx += 9;
-      if (++col >= 16) {
+      dx += pitch;
+      if (++col >= dotsPerRow) {
         col = 0;
         dx = bx + padX;
         ty += 9;
@@ -949,6 +952,19 @@ function roundRectPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: n
 function fmtRate(v: number): string {
   if (v >= 1000) return `${(v / 1000).toFixed(1)}k/s`;
   return `${Math.round(v)}/s`;
+}
+
+/**
+ * Cell width and gap for a record strip of `cells` servers across `width`. A
+ * small fleet gets wide, well-separated cells; a large one gives up the gap
+ * before it gives up fitting inside the box.
+ */
+function stripCells(width: number, cells: number): { cw: number; cellGap: number } {
+  for (const cellGap of [2, 1]) {
+    const cw = Math.min(16, (width - (cells - 1) * cellGap) / cells);
+    if (cw >= (cellGap === 2 ? 3 : 1)) return { cw, cellGap };
+  }
+  return { cw: Math.max(0.5, width / cells), cellGap: 0 };
 }
 
 /** A healthy server that no client is sending anything to. */

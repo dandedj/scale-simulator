@@ -305,17 +305,20 @@ export class DnsSimulation {
       const c = this.cohorts.pop();
       if (c?.reResolveEvent) c.reResolveEvent.active = false;
     }
-    // Baseline fleet size: spawn booting servers up, drain extras down.
-    let live = this.liveCount();
-    while (live < this.cfg.servers.count) {
+    // Baseline fleet size: spawn booting servers up, drain extras down. Count
+    // only the servers that are staying — one already draining is on its way
+    // out, and counting it again would drain another in its place on every
+    // step of a slider being dragged down.
+    let staying = this.servers.filter((s) => s.state === 'healthy' || s.state === 'booting').length;
+    while (staying < this.cfg.servers.count) {
       this.spawnServer(false);
-      live++;
+      staying++;
     }
-    while (live > this.cfg.servers.count) {
+    while (staying > this.cfg.servers.count) {
       const victim = this.servers.find((s) => s.state === 'healthy') ?? this.servers.find((s) => s.state === 'booting');
       if (!victim) break;
       this.removeServer(victim, true);
-      live--;
+      staying--;
     }
     this.rebalance();
   }
@@ -925,7 +928,8 @@ export class DnsSimulation {
     return sum;
   }
 
-  private liveCount(): number {
+  /** Servers the fleet is running right now: booting and draining included, down ones not. */
+  liveCount(): number {
     let n = 0;
     for (const s of this.servers) if (s.state !== 'down') n++;
     return n;
